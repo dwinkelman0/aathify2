@@ -1,10 +1,10 @@
 [package]
 name = "xtask"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-tokio-postgres = "0.7"
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
