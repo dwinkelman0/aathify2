@@ -1,6 +1,6 @@
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Rect},
+    layout::{Constraint, Layout, Rect},
     widgets::Widget,
 };
 
@@ -34,6 +34,8 @@ impl Widget for ChatView {
 
 impl Widget for &ChatView {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        self.messages[0].clone().render(area, buf);
+        for msg in &self.messages {
+            msg.render(area, buf);
+        }
     }
 }

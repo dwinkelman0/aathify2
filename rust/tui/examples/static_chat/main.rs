@@ -43,9 +43,14 @@ fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    let view = ChatView::new(vec![Message {
-        content: MessageContent::AssistantResponse(GREETING.to_string()),
-    }]);
+    let view = ChatView::new(vec![
+        Message {
+            content: MessageContent::AssistantResponse(GREETING.to_string()),
+        },
+        Message {
+            content: MessageContent::UserRequest("I'm confused ... pls help".into()),
+        },
+    ]);
     loop {
         terminal.draw(|frame| frame.render_widget(&view, frame.area()))?;
         // Any keypress quits.
