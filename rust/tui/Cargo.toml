@@ -1,0 +1,15 @@
+[package]
+name = "srs-tui"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "srs_tui"
+path = "src/lib.rs"
+
+[dependencies]
+ratatui.workspace = true
+crossterm.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
