@@ -1,0 +1,24 @@
+# Flyway configuration for aathify2.
+#
+# How to point at a database (no credentials are stored in this file —
+# everything secret comes from the environment):
+#
+#   export FLYWAY_URL=jdbc:postgresql://localhost:5432/srs_test
+#   export FLYWAY_USER=postgres
+#   export FLYWAY_PASSWORD=secret
+#   flyway -configFiles=flyway/flyway.toml migrate
+#
+# Any value below can be overridden per-invocation on the CLI, e.g.:
+#
+#   flyway -configFiles=flyway/flyway.toml \
+#     -url=jdbc:postgresql://localhost:5433/srs_test \
+#     -user=postgres -password=test migrate
+
+[flyway]
+locations = ["filesystem:./migrations"]
+table = "flyway_schema_history"
+
+[environments.default]
+url = "${FLYWAY_URL}"
+user = "${FLYWAY_USER}"
+password = "${FLYWAY_PASSWORD}"

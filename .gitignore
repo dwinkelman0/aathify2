@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+rust/db/target/
+**/*.rs.bk
+
+# Cargo lockfile: kept for binaries; uncomment to ignore for pure libraries
+# Cargo.lock
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Local env overrides
+.env
