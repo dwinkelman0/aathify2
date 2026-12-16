@@ -52,7 +52,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         },
     ]);
     loop {
-        terminal.draw(|frame| frame.render_widget(&view, frame.area()))?;
+        terminal.draw(|frame| view.render(frame))?;
         // Any keypress quits.
         if matches!(event::read()?, Event::Key(_)) {
             break;
