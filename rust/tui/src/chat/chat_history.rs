@@ -1,6 +1,6 @@
 use itertools::Itertools as _;
 use ratatui::{
-    layout::{Constraint, Flex, Layout},
+    layout::{Constraint, Flex, Layout, Rect},
     Frame,
 };
 
@@ -18,8 +18,7 @@ impl ChatHistory {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame) {
-        let area = frame.area();
+    pub fn render(&self, frame: &mut Frame, area: Rect) {
         let [content, _] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
