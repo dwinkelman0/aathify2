@@ -13,3 +13,4 @@ crossterm.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+itertools = "0.16.0"

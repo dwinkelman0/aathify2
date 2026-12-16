@@ -1,9 +1,9 @@
 use ratatui::{
-    buffer::Buffer,
-    layout::{Alignment, Constraint, Flex, Layout, Rect},
-    style::{Color, Style},
-    widgets::{Block, Padding, Paragraph, Widget},
+    layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
+    style::Color,
 };
+
+use crate::chat::bubble::Bubble;
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -17,76 +17,49 @@ pub enum MessageContent {
     UserRequest(String),
 }
 
-impl Message {
-    /// Text payload of the message.
-    pub(crate) fn text(&self) -> &str {
-        match &self.content {
-            MessageContent::AssistantResponse(s) | MessageContent::UserRequest(s) => s,
+fn generate_lines(text: &str, max_width: u16) -> Vec<String> {
+    let text_lines = text.split('\n');
+    let mut lines = Vec::new();
+    for text_line in text_lines {
+        let words = text_line.split_whitespace();
+        let mut current_line = String::new();
+        for word in words {
+            if current_line.len() + word.len() + 1 > max_width as usize {
+                lines.push(current_line);
+                current_line = String::from(word);
+            } else {
+                if current_line.len() > 0 {
+                    current_line += " ";
+                }
+                current_line += word;
+            }
         }
+        lines.push(current_line);
     }
-
-    /// Height in rows of the bordered bubble when rendered at `width`.
-    ///
-    /// Accounts for the top/bottom borders plus horizontal chrome
-    /// (borders + horizontal padding), wrapping logical lines to fit.
-    pub(crate) fn height(&self, width: u16) -> u16 {
-        // Bordered block (1 cell each side) + horizontal padding of 2 each side.
-        let inner = usize::from(width.saturating_sub(6)).max(1);
-        let rows: usize = self
-            .text()
-            .split('\n')
-            .map(|line| {
-                let cells = line.chars().count().max(1);
-                cells.div_ceil(inner).max(1)
-            })
-            .sum();
-        // Top + bottom borders.
-        u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX)
-    }
+    lines
 }
 
-impl Widget for Message {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl Message {
+    pub fn as_bubble(&self, max_width: u16) -> Bubble {
+        let layout = Layout::new(Direction::Horizontal, [Constraint::Percentage(60)]);
+        let [content] = layout.areas(Rect::new(0, 0, max_width, 1));
+        let max_width = content.width.min(100);
+
         match &self.content {
-            MessageContent::AssistantResponse(s) | MessageContent::UserRequest(s) => {
-                struct Props {
-                    bg: Color,
-                    fg: Color,
-                    alignment: Alignment,
-                    flex: Flex,
-                }
-
-                let props = match &self.content {
-                    MessageContent::AssistantResponse(_) => Props {
-                        bg: Color::Blue,
-                        fg: Color::White,
-                        alignment: Alignment::Left,
-                        flex: Flex::Start,
-                    },
-                    MessageContent::UserRequest(_) => Props {
-                        bg: Color::Gray,
-                        fg: Color::Black,
-                        alignment: Alignment::Right,
-                        flex: Flex::End,
-                    },
-                };
-
-                let layout = Layout::horizontal([Constraint::Percentage(60)])
-                    .flex(props.flex)
-                    .horizontal_margin(3);
-                let [content] = layout.areas(area);
-
-                let block = Block::new()
-                    .padding(Padding::new(2, 2, 1, 1))
-                    .style(Style::new().bg(props.bg));
-
-                let paragraph = Paragraph::new(s.clone())
-                    .alignment(props.alignment)
-                    .style(Style::new().fg(props.fg))
-                    .block(block);
-
-                paragraph.render(content, buf);
-            }
+            MessageContent::AssistantResponse(s) => Bubble {
+                lines: generate_lines(s, max_width),
+                bg: Color::Blue,
+                fg: Color::White,
+                alignment: Alignment::Left,
+                flex: Flex::Start,
+            },
+            MessageContent::UserRequest(s) => Bubble {
+                lines: generate_lines(s, max_width),
+                bg: Color::Gray,
+                fg: Color::Black,
+                alignment: Alignment::Right,
+                flex: Flex::End,
+            },
         }
     }
 }
