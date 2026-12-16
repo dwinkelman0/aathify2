@@ -4,11 +4,11 @@ use std::io::{self, Stdout};
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode},
+    event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{backend::CrosstermBackend, text::Line, Terminal};
 use srs_tui::chat::{
     chat_view::ChatView,
     message::{Message, MessageContent},
@@ -48,13 +48,15 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
             content: MessageContent::AssistantResponse(GREETING.to_string()),
         },
         Message {
-            content: MessageContent::UserRequest("I'm confused ... pls help".into()),
+            content: MessageContent::UserRequest(vec![Line::from("I'm confused ... pls help")]),
         },
     ]);
     loop {
         terminal.draw(|frame| view.render(frame))?;
         if let Event::Key(key) = event::read()? {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
                 break;
             }
             view.handle_key(key);

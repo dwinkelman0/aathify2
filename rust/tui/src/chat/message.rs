@@ -1,6 +1,7 @@
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
     style::Color,
+    text::Line,
 };
 
 use crate::chat::{bubble::Bubble, wrap_lines::wrap_lines};
@@ -14,7 +15,7 @@ pub struct Message {
 #[derive(Debug, Clone)]
 pub enum MessageContent {
     AssistantResponse(String),
-    UserRequest(String),
+    UserRequest(Vec<Line<'static>>),
 }
 
 impl Message {
@@ -31,8 +32,11 @@ impl Message {
                 alignment: Alignment::Left,
                 flex: Flex::Start,
             },
-            MessageContent::UserRequest(s) => Bubble {
-                lines: wrap_lines(s, max_width),
+            MessageContent::UserRequest(lines) => Bubble {
+                lines: lines
+                    .iter()
+                    .flat_map(|line| wrap_lines(&line.to_string(), max_width))
+                    .collect(),
                 bg: Color::Gray,
                 fg: Color::Black,
                 alignment: Alignment::Right,

@@ -8,6 +8,7 @@ use crate::chat::{
     bubble::Bubble,
     message::{Message, MessageContent::UserRequest},
 };
+use ratatui::text::Line;
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatHistory {
@@ -21,9 +22,9 @@ impl ChatHistory {
         }
     }
 
-    pub fn submit_user_message(&mut self, s: String) {
+    pub fn submit_user_message(&mut self, lines: Vec<Line<'static>>) {
         self.messages.push(Message {
-            content: UserRequest(s),
+            content: UserRequest(lines),
         })
     }
 
