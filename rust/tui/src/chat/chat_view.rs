@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, ModifierKeyCode};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, ModifierKeyCode, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout},
     Frame,
@@ -20,21 +20,37 @@ impl ChatView {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Enter => {
-                let lines = self.input.take();
-                if !lines.iter().all(|line| line.to_string().trim().is_empty()) {
-                    self.history.submit_user_message(lines);
+    pub fn handle_key(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => match key.code {
+                KeyCode::Enter => {
+                    let lines = self.input.take();
+                    if !lines.iter().all(|line| line.to_string().trim().is_empty()) {
+                        self.history.submit_user_message(lines);
+                    }
                 }
-            }
-            KeyCode::Modifier(m) => match m {
-                ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift => self
-                    .input
-                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
-                _ => todo!(),
+                // Fixed-step scrollback: this handler never sees the viewport
+                // height, so a full-viewport page isn't measurable here.
+                // PageUp/PageDown move a fixed 10 lines; the history clamps the
+                // offset against the real viewport at render time.
+                // Up/Down/Left/Right fall through to the input so the textarea
+                // keeps cursor movement; history scrolling is on the wheel.
+                KeyCode::PageUp => self.history.scroll_up(10),
+                KeyCode::PageDown => self.history.scroll_down(10),
+                KeyCode::Modifier(m) => match m {
+                    ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift => self
+                        .input
+                        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
+                    _ => todo!(),
+                },
+                _ => self.input.handle_key(key),
             },
-            _ => self.input.handle_key(key),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.history.scroll_up(3),
+                MouseEventKind::ScrollDown => self.history.scroll_down(3),
+                _ => {}
+            },
+            _ => {}
         }
     }
 
