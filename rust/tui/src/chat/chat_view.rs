@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Layout},
     Frame,
@@ -19,8 +20,13 @@ impl ChatView {
         }
     }
 
-    /// Render the view into the frame, stacking bubbles top-down and
-    /// drawing a scrollbar in the 1-wide right rail.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.history.submit_user_message(self.input.take()),
+            _ => self.input.handle_key(key),
+        }
+    }
+
     pub fn render(&self, frame: &mut Frame) {
         let [history_area, input_area] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(frame.area());

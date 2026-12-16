@@ -4,7 +4,10 @@ use ratatui::{
     Frame,
 };
 
-use crate::chat::{bubble::Bubble, message::Message};
+use crate::chat::{
+    bubble::Bubble,
+    message::{Message, MessageContent::UserRequest},
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatHistory {
@@ -16,6 +19,12 @@ impl ChatHistory {
         Self {
             messages: messages.into_iter().collect_vec(),
         }
+    }
+
+    pub fn submit_user_message(&mut self, s: String) {
+        self.messages.push(Message {
+            content: UserRequest(s),
+        })
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect) {

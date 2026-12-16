@@ -1,10 +1,10 @@
-//! Minimal static chat demo: draw one assistant bubble, quit on any key.
+//! Minimal static chat demo: type into the input box, ESC quits.
 
 use std::io::{self, Stdout};
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event},
+    event::{self, Event, KeyCode},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -43,7 +43,7 @@ fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    let view = ChatView::new(vec![
+    let mut view = ChatView::new(vec![
         Message {
             content: MessageContent::AssistantResponse(GREETING.to_string()),
         },
@@ -53,9 +53,11 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     ]);
     loop {
         terminal.draw(|frame| view.render(frame))?;
-        // Any keypress quits.
-        if matches!(event::read()?, Event::Key(_)) {
-            break;
+        if let Event::Key(key) = event::read()? {
+            if key.code == KeyCode::Esc {
+                break;
+            }
+            view.handle_key(key);
         }
     }
     Ok(())
