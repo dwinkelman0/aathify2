@@ -31,12 +31,12 @@ impl ChatView {
                 }
                 // Fixed-step scrollback: this handler never sees the viewport
                 // height, so a full-viewport page isn't measurable here.
-                // PageUp/PageDown move a fixed 10 lines; the history clamps the
-                // offset against the real viewport at render time.
+                // PageUp/PageDown move a fixed 5 messages; the history snaps
+                // back to the tail once scrolling reaches the newest message.
                 // Up/Down/Left/Right fall through to the input so the textarea
                 // keeps cursor movement; history scrolling is on the wheel.
-                KeyCode::PageUp => self.history.scroll_up(10),
-                KeyCode::PageDown => self.history.scroll_down(10),
+                KeyCode::PageUp => self.history.scroll_up(5),
+                KeyCode::PageDown => self.history.scroll_down(5),
                 KeyCode::Modifier(m) => match m {
                     ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift => self
                         .input
@@ -46,8 +46,8 @@ impl ChatView {
                 _ => self.input.handle_key(key),
             },
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.history.scroll_up(3),
-                MouseEventKind::ScrollDown => self.history.scroll_down(3),
+                MouseEventKind::ScrollUp => self.history.scroll_up(1),
+                MouseEventKind::ScrollDown => self.history.scroll_down(1),
                 _ => {}
             },
             _ => {}

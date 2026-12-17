@@ -7,6 +7,7 @@ use ratatui::{
 };
 
 /// Ready-to-render message
+#[derive(Debug, Clone)]
 pub struct Bubble {
     pub lines: Vec<Line<'static>>,
     pub bg: Color,

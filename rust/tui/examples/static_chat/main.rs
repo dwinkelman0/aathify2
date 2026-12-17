@@ -9,10 +9,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, text::Line, Terminal};
-use srs_tui::chat::{
-    chat_view::ChatView,
-    message::{Message, MessageContent},
-};
+use srs_tui::chat::{chat_view::ChatView, message::Message};
 
 /// Fixed assistant greeting shown in the single bubble.
 const GREETING: &str =
@@ -44,12 +41,8 @@ fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     let mut view = ChatView::new(vec![
-        Message {
-            content: MessageContent::AssistantResponse(GREETING.to_string()),
-        },
-        Message {
-            content: MessageContent::UserRequest(vec![Line::from("I'm confused ... pls help")]),
-        },
+        Message::new_assistant(GREETING.to_string()),
+        Message::new_user(vec![Line::from("I'm confused ... pls help")]),
     ]);
     loop {
         terminal.draw(|frame| view.render(frame))?;
