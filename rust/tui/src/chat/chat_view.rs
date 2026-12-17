@@ -54,7 +54,7 @@ impl ChatView {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame) {
+    pub fn render(&mut self, frame: &mut Frame) {
         let [history_area, input_area] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(frame.area());
         self.history.render(frame, history_area);

@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::Range};
+use std::ops::Range;
 
 use itertools::Itertools as _;
 use ratatui::{
@@ -8,10 +8,12 @@ use ratatui::{
     Frame,
 };
 
-use crate::chat::message::Message;
+use crate::chat::{bubble::Bubble, message::Message};
 
 /// Gap between adjacent bubbles, in lines. Must match the `spacing` used in `render`.
 const BUBBLE_SPACING: u16 = 1;
+/// Margin left and right of the bubble stack.
+const HORIZONTAL_MARGIN: u16 = 3;
 
 /// Message-anchored scroll position.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,7 +22,8 @@ pub enum ScrollState {
     #[default]
     Bottom,
 
-    /// Unresolved scroll up from Bottom
+    /// Unresolved scroll up from Bottom by N messages. Resolved at render
+    /// time (where the viewport is known) so key handling never needs it.
     UpFromBottom(usize),
 
     /// Pin the Nth message to the top of the screen, and cascade from there.
@@ -48,49 +51,77 @@ impl ChatHistory {
 
     pub fn push_assistant_message(&mut self, text: String) {
         self.messages.push(Message::new_assistant(text));
+        self.scroll_to_bottom();
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll = ScrollState::Bottom;
     }
 
+    /// Count how many messages from `iter` fit in `rect`, newest of the
+    /// iterator first. Only gaps *between* bubbles cost spacing.
     fn fill_height<'m>(&self, iter: impl Iterator<Item = &'m Message>, rect: Rect) -> usize {
-        let mut height = 0;
+        let mut used: u16 = 0;
         let mut count = 0;
         for message in iter {
             let bubble_height = message.bubble_for(rect.width).get_height();
-            if height + bubble_height + BUBBLE_SPACING > rect.height {
+            let need = bubble_height + if count == 0 { 0 } else { BUBBLE_SPACING };
+            if used + need > rect.height {
                 break;
             }
-            height += bubble_height + BUBBLE_SPACING;
+            used += need;
             count += 1;
         }
         count
     }
 
-    /// Resolve the scroll state based on the current scroll position and the available rectangle.
-    /// Placeholder states (e.g., `ScrollState::UpFromBottom(above)`) are resolved and updated.
-    fn get_bubble_range(&mut self, scroll_state: ScrollState, rect: Rect) -> Range<usize> {
+    /// Start index of the Bottom tail window: the newest-first fill.
+    fn tail_top(&self, rect: Rect) -> usize {
+        let len = self.messages.len();
+        len - self.fill_height(self.messages.iter().rev(), rect)
+    }
+
+    /// Resolve the visible message window for `rect`.
+    ///
+    /// Placeholder states ([`ScrollState::UpFromBottom`]) are resolved into
+    /// [`ScrollState::Focused`] / [`ScrollState::Bottom`] here so key
+    /// handling never needs the viewport.
+    fn get_bubble_range(&mut self, rect: Rect) -> Range<usize> {
+        let len = self.messages.len();
+        if len == 0 {
+            self.scroll = ScrollState::Bottom;
+            return 0..0;
+        }
         match self.scroll {
-            ScrollState::Bottom => 0..self.fill_height(self.messages.iter(), rect),
-            ScrollState::UpFromBottom(above) => {
-                let bottom_range = self.get_bubble_range(ScrollState::Bottom, rect);
-                self.scroll = ScrollState::Focused(bottom_range.end + above);
-                self.get_bubble_range(self.scroll, rect)
+            ScrollState::Bottom => {
+                let n = self.fill_height(self.messages.iter().rev(), rect);
+                (len - n)..len
             }
-            ScrollState::Focused(current_last) => {
-                let n = self.fill_height(self.messages.iter().skip(current_last).rev(), rect);
-                if n >= current_last {
+            ScrollState::UpFromBottom(above) => {
+                let tail_top = self.tail_top(rect);
+                self.scroll = ScrollState::Focused(tail_top.saturating_sub(above));
+                self.get_bubble_range(rect)
+            }
+            ScrollState::Focused(i) => {
+                let i = i.min(len);
+                let tail_top = self.tail_top(rect);
+                if i >= tail_top {
                     self.scroll = ScrollState::Bottom;
-                    self.get_bubble_range(self.scroll, rect)
-                } else {
-                    (current_last - n)..current_last
+                    return self.get_bubble_range(rect);
                 }
+                let n = self.fill_height(self.messages[i..].iter(), rect);
+                i..(i + n)
             }
         }
     }
 
+    /// Scroll up (toward older messages): the top pin moves to a *smaller*
+    /// message index.
     pub fn scroll_up(&mut self, n: usize) {
+        if self.messages.is_empty() {
+            self.scroll = ScrollState::Bottom;
+            return;
+        }
         match self.scroll {
             ScrollState::Bottom => {
                 self.scroll = ScrollState::UpFromBottom(n);
@@ -98,13 +129,20 @@ impl ChatHistory {
             ScrollState::UpFromBottom(above) => {
                 self.scroll = ScrollState::UpFromBottom(above + n);
             }
-            ScrollState::Focused(current_last) => {
-                self.scroll = ScrollState::Focused((current_last + n).min(self.messages.len() - 1));
+            ScrollState::Focused(i) => {
+                self.scroll = ScrollState::Focused(i.saturating_sub(n));
             }
         }
     }
 
+    /// Scroll down (toward newer messages). A [`ScrollState::Focused`] pin
+    /// just moves to a larger index; the render-time snap covers the tail,
+    /// so no viewport is needed here.
     pub fn scroll_down(&mut self, n: usize) {
+        if self.messages.is_empty() {
+            self.scroll = ScrollState::Bottom;
+            return;
+        }
         match self.scroll {
             ScrollState::Bottom => {}
             ScrollState::UpFromBottom(above) => {
@@ -114,17 +152,173 @@ impl ChatHistory {
                     self.scroll = ScrollState::UpFromBottom(above - n);
                 }
             }
-            ScrollState::Focused(current_last) => {
-                if current_last <= n {
-                    self.scroll = ScrollState::Bottom;
-                } else {
-                    self.scroll = ScrollState::Focused(current_last - n);
-                }
+            ScrollState::Focused(i) => {
+                self.scroll = ScrollState::Focused(i.saturating_add(n));
             }
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect) {
-        todo!();
+    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let [content_area, gutter_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+
+        // Only Bottom and Focused scroll states are possible after this call.
+        let range = self.get_bubble_range(content_area);
+        let len = self.messages.len();
+
+        // Clone the cached bubbles for the visible window.
+        let bubbles: Vec<Bubble> = range
+            .clone()
+            .map(|idx| self.messages[idx].bubble_for(content_area.width))
+            .collect();
+
+        let flex = match self.scroll {
+            ScrollState::Bottom => Flex::End,
+            ScrollState::Focused(_) => Flex::Start,
+            _ => unreachable!("Unexpected scroll state"),
+        };
+
+        if !bubbles.is_empty() {
+            let rows = Layout::vertical(bubbles.iter().map(|b| Constraint::Length(b.get_height())))
+                .flex(flex)
+                .spacing(BUBBLE_SPACING)
+                .horizontal_margin(HORIZONTAL_MARGIN)
+                .split(content_area);
+            for (bubble, row) in bubbles.into_iter().zip(rows.iter()) {
+                frame.render_widget(bubble, *row);
+            }
+        }
+
+        // No vertical margin: bubbles may use the full content height, so the
+        // scrollbar tracks raw bubble heights plus inter-bubble spacing.
+        let heights: Vec<u16> = self
+            .messages
+            .iter()
+            .map(|m| m.bubble_for(content_area.width).get_height())
+            .collect();
+        let spacing = usize::from(BUBBLE_SPACING);
+        let total: usize = heights.iter().map(|h| usize::from(*h)).sum::<usize>()
+            + spacing * len.saturating_sub(1);
+        let window_start: usize = heights[..range.start]
+            .iter()
+            .map(|h| usize::from(*h))
+            .sum::<usize>()
+            + spacing * range.start;
+        let viewport = usize::from(content_area.height);
+        let content_length = total;
+        let position = match self.scroll {
+            ScrollState::Bottom => content_length.saturating_sub(viewport),
+            _ => window_start,
+        };
+        let mut scrollbar_state = ScrollbarState::new(content_length)
+            .position(position)
+            .viewport_content_length(viewport);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            gutter_area,
+            &mut scrollbar_state,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    const WIDTH: u16 = 40;
+    const HEIGHT: u16 = 10;
+
+    /// Ten single-line messages; the tail window holds the newest two.
+    fn ten_messages() -> Vec<Message> {
+        (0..10)
+            .map(|i| Message::new_assistant(format!("message {i}")))
+            .collect()
+    }
+
+    fn rendered(history: &mut ChatHistory) -> String {
+        let backend = TestBackend::new(WIDTH, HEIGHT);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| history.render(frame, frame.area()))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn tail_pins_newest() {
+        let mut history = ChatHistory::new(ten_messages());
+        let text = rendered(&mut history);
+        assert_eq!(history.scroll, ScrollState::Bottom);
+        assert!(text.contains("message 9"), "tail must show newest");
+        assert!(!text.contains("message 0"), "tail must not show oldest");
+    }
+
+    #[test]
+    fn scroll_up_reveals_older() {
+        let mut history = ChatHistory::new(ten_messages());
+        history.scroll_up(1);
+        let text = rendered(&mut history);
+        assert_eq!(history.scroll, ScrollState::Focused(7));
+        assert!(text.contains("message 7"), "must reveal older message");
+        assert!(!text.contains("message 9"), "newest scrolls out");
+    }
+
+    #[test]
+    fn scroll_down_returns_to_bottom() {
+        let mut history = ChatHistory::new(ten_messages());
+        history.scroll_up(1);
+        rendered(&mut history);
+        history.scroll_down(1);
+        let text = rendered(&mut history);
+        assert_eq!(history.scroll, ScrollState::Bottom);
+        assert!(text.contains("message 9"));
+        assert!(!text.contains("message 7"));
+    }
+
+    #[test]
+    fn focus_inside_tail_snaps_sooner() {
+        let mut history = ChatHistory::new(ten_messages());
+        // Up 1 lands one above the tail; down 1 re-enters it and snaps.
+        history.scroll_up(1);
+        rendered(&mut history);
+        history.scroll_down(1);
+        rendered(&mut history);
+        assert_eq!(history.scroll, ScrollState::Bottom);
+
+        // Up 5 / down 4 stays a full step above the tail: still focused.
+        let mut history = ChatHistory::new(ten_messages());
+        history.scroll_up(5);
+        rendered(&mut history);
+        assert_eq!(history.scroll, ScrollState::Focused(3));
+        history.scroll_down(4);
+        let text = rendered(&mut history);
+        assert_eq!(history.scroll, ScrollState::Focused(7));
+        assert!(text.contains("message 7"));
+        assert!(!text.contains("message 9"));
+    }
+
+    #[test]
+    fn new_messages_reset_to_bottom() {
+        let mut history = ChatHistory::new(ten_messages());
+        history.scroll_up(3);
+        rendered(&mut history);
+        assert!(matches!(history.scroll, ScrollState::Focused(_)));
+
+        history.submit_user_message(vec![Line::from("hello")]);
+        assert_eq!(history.scroll, ScrollState::Bottom);
+
+        history.scroll_up(3);
+        rendered(&mut history);
+        history.push_assistant_message("fresh answer".to_string());
+        assert_eq!(history.scroll, ScrollState::Bottom);
+        let text = rendered(&mut history);
+        assert!(text.contains("fresh answer"));
     }
 }
