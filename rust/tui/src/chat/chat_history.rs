@@ -178,7 +178,6 @@ impl ChatHistory {
 
         // Only Bottom and Focused scroll states are possible after this call.
         let range = self.get_bubble_range(content_area);
-        let len = self.messages.len();
 
         // Clone the cached bubbles for the visible window.
         let bubbles: Vec<Bubble> = range
@@ -226,34 +225,33 @@ impl ChatHistory {
             }
         }
 
-        // No vertical margin: bubbles may use the full content height, so the
-        // scrollbar tracks raw bubble heights plus inter-bubble spacing.
-        let heights: Vec<u16> = self
-            .messages
-            .iter()
-            .map(|m| m.bubble_for(content_area.width).get_height())
-            .collect();
-        let spacing = usize::from(BUBBLE_SPACING);
-        let total: usize = heights.iter().map(|h| usize::from(*h)).sum::<usize>()
-            + spacing * len.saturating_sub(1);
-        let window_start: usize = heights[..range.start]
-            .iter()
-            .map(|h| usize::from(*h))
-            .sum::<usize>()
-            + spacing * range.start;
-        let viewport = usize::from(content_area.height);
-        let content_length = total;
-        let position = match self.scroll {
-            ScrollState::Bottom => content_length.saturating_sub(viewport),
-            _ => window_start,
+        let viewport_height = bubble_area.height as usize;
+        let (bubble_starting_positions, content_length) = {
+            let mut positions = Vec::new();
+            let mut total_height: usize = 0;
+            for bubble in self.messages.iter() {
+                positions.push(total_height);
+                total_height +=
+                    (bubble.bubble_for(content_area.width).get_height() + BUBBLE_SPACING) as usize;
+            }
+            (
+                positions,
+                total_height.saturating_sub(BUBBLE_SPACING as usize),
+            )
         };
-        let mut scrollbar_state = ScrollbarState::new(content_length)
-            .position(position)
-            .viewport_content_length(viewport);
+
+        let position = match self.scroll {
+            ScrollState::Bottom => content_length.saturating_sub(viewport_height),
+            ScrollState::Focused(n) => bubble_starting_positions.get(n).copied().unwrap_or(0),
+            _ => unreachable!("Unexpected scroll state"),
+        };
+
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight),
             gutter_area,
-            &mut scrollbar_state,
+            &mut ScrollbarState::new(content_length.saturating_sub(viewport_height))
+                .position(position)
+                .viewport_content_length(viewport_height),
         );
     }
 }
