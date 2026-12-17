@@ -3,8 +3,9 @@ use std::ops::Range;
 use itertools::Itertools as _;
 use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
+    style::Style,
     text::Line,
-    widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
     Frame,
 };
 
@@ -32,6 +33,7 @@ pub enum ScrollState {
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatHistory {
+    debug_mode: bool,
     messages: Vec<Message>,
     scroll: ScrollState,
 }
@@ -39,6 +41,7 @@ pub struct ChatHistory {
 impl ChatHistory {
     pub fn new(messages: impl IntoIterator<Item = Message>) -> Self {
         Self {
+            debug_mode: true,
             messages: messages.into_iter().collect_vec(),
             scroll: ScrollState::Bottom,
         }
@@ -88,30 +91,30 @@ impl ChatHistory {
     /// handling never needs the viewport.
     fn get_bubble_range(&mut self, rect: Rect) -> Range<usize> {
         let len = self.messages.len();
-        if len == 0 {
-            self.scroll = ScrollState::Bottom;
-            return 0..0;
-        }
-        match self.scroll {
-            ScrollState::Bottom => {
-                let n = self.fill_height(self.messages.iter().rev(), rect);
-                (len - n)..len
-            }
-            ScrollState::UpFromBottom(above) => {
-                let tail_top = self.tail_top(rect);
-                self.scroll = ScrollState::Focused(tail_top.saturating_sub(above));
-                self.get_bubble_range(rect)
-            }
-            ScrollState::Focused(i) => {
-                let i = i.min(len);
-                let tail_top = self.tail_top(rect);
-                if i >= tail_top {
-                    self.scroll = ScrollState::Bottom;
-                    return self.get_bubble_range(rect);
+        if len > 0 {
+            match self.scroll {
+                ScrollState::Bottom => {
+                    let n = self.fill_height(self.messages.iter().rev(), rect);
+                    (if n >= len { 0 } else { len - n - 1 })..len
                 }
-                let n = self.fill_height(self.messages[i..].iter(), rect);
-                i..(i + n)
+                ScrollState::UpFromBottom(above) => {
+                    let tail_top = self.tail_top(rect);
+                    self.scroll = ScrollState::Focused(tail_top.saturating_sub(above));
+                    self.get_bubble_range(rect)
+                }
+                ScrollState::Focused(i) => {
+                    let i = i.min(len);
+                    let tail_top = self.tail_top(rect);
+                    if i >= tail_top {
+                        self.scroll = ScrollState::Bottom;
+                        return self.get_bubble_range(rect);
+                    }
+                    let n = self.fill_height(self.messages[i..].iter(), rect);
+                    i..(i + n + 1).min(len)
+                }
             }
+        } else {
+            0..0
         }
     }
 
@@ -162,6 +165,17 @@ impl ChatHistory {
         let [content_area, gutter_area] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
+        // Generate a debug zone
+        let [bubble_area, debug_area] = Layout::vertical([
+            Constraint::Min(0),
+            if self.debug_mode {
+                Constraint::Length(1)
+            } else {
+                Constraint::Length(0)
+            },
+        ])
+        .areas(content_area);
+
         // Only Bottom and Focused scroll states are possible after this call.
         let range = self.get_bubble_range(content_area);
         let len = self.messages.len();
@@ -172,20 +186,43 @@ impl ChatHistory {
             .map(|idx| self.messages[idx].bubble_for(content_area.width))
             .collect();
 
-        let flex = match self.scroll {
-            ScrollState::Bottom => Flex::End,
-            ScrollState::Focused(_) => Flex::Start,
-            _ => unreachable!("Unexpected scroll state"),
-        };
-
         if !bubbles.is_empty() {
-            let rows = Layout::vertical(bubbles.iter().map(|b| Constraint::Length(b.get_height())))
-                .flex(flex)
-                .spacing(BUBBLE_SPACING)
-                .horizontal_margin(HORIZONTAL_MARGIN)
-                .split(content_area);
+            let mut total_height: u16 = 0;
+            let constrainer = |bubble: &Bubble| {
+                total_height += bubble.get_height();
+                let constraint = if total_height > bubble_area.height {
+                    Constraint::Min(0)
+                } else {
+                    Constraint::Length(bubble.get_height())
+                };
+                total_height += BUBBLE_SPACING;
+                constraint
+            };
+
+            let rows = match self.scroll {
+                ScrollState::Bottom => {
+                    let mut constraints = bubbles.iter().rev().map(constrainer).collect_vec();
+                    constraints.reverse();
+                    Layout::vertical(constraints.clone()).flex(Flex::End)
+                }
+                ScrollState::Focused(_) => {
+                    Layout::vertical(bubbles.iter().map(constrainer)).flex(Flex::Start)
+                }
+                _ => unreachable!("Unexpected scroll state"),
+            }
+            .spacing(BUBBLE_SPACING)
+            .horizontal_margin(HORIZONTAL_MARGIN)
+            .split(bubble_area);
             for (bubble, row) in bubbles.into_iter().zip(rows.iter()) {
                 frame.render_widget(bubble, *row);
+            }
+
+            if self.debug_mode {
+                frame.render_widget(
+                    Paragraph::new(format!("Debug: {:?}; Bubbles: {:?}", self.scroll, range))
+                        .style(Style::new().italic()),
+                    debug_area,
+                );
             }
         }
 
