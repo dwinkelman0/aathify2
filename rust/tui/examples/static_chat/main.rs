@@ -9,7 +9,11 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, text::Line, Terminal};
-use srs_tui::chat::{chat_view::ChatView, message::Message};
+use srs_tui::chat::{
+    card::{Card, CardReviewPhase, CardReviewState, Rating},
+    chat_view::ChatView,
+    message::Message,
+};
 
 /// Fixed assistant greeting shown in the single bubble.
 const GREETING: &str =
@@ -39,11 +43,44 @@ fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     Terminal::new(CrosstermBackend::new(stdout)).map_err(anyhow::Error::from)
 }
 
+/// Single sample card reused across review phases so they are comparable.
+fn sample_card() -> Card {
+    Card {
+        id: "sample-card".to_string(),
+        front: "What is spaced repetition?".to_string(),
+        back: "A study technique that schedules reviews at increasing intervals.".to_string(),
+    }
+}
+
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     let mut view = ChatView::new(vec![
         Message::new_assistant(GREETING.to_string()),
         Message::new_info("This is an info message.".to_string()),
         Message::new_user(vec![Line::from("I'm confused ... pls help")]),
+        Message::new_card_review(CardReviewState {
+            card: sample_card(),
+            phase: CardReviewPhase::Prompting,
+        }),
+        Message::new_card_review(CardReviewState {
+            card: sample_card(),
+            phase: CardReviewPhase::Revealed,
+        }),
+        Message::new_card_review(CardReviewState {
+            card: sample_card(),
+            phase: CardReviewPhase::Graded(Rating::Again),
+        }),
+        Message::new_card_review(CardReviewState {
+            card: sample_card(),
+            phase: CardReviewPhase::Graded(Rating::Hard),
+        }),
+        Message::new_card_review(CardReviewState {
+            card: sample_card(),
+            phase: CardReviewPhase::Graded(Rating::Good),
+        }),
+        Message::new_card_review(CardReviewState {
+            card: sample_card(),
+            phase: CardReviewPhase::Graded(Rating::Easy),
+        }),
     ]);
     loop {
         terminal.draw(|frame| view.render(frame))?;

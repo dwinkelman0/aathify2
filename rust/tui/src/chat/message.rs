@@ -6,7 +6,8 @@ use ratatui::{
     text::Line,
 };
 
-use crate::chat::bubble::{Bubble, ChatBubble, InfoBubble, InfoPart};
+use crate::chat::bubble::{Bubble, CardBubble, ChatBubble, InfoBubble, InfoPart};
+use crate::chat::card::CardReviewState;
 
 pub struct Message {
     pub content: MessageContent,
@@ -19,6 +20,7 @@ pub enum MessageContent {
     AssistantResponse(String),
     UserRequest(Vec<Line<'static>>),
     Info(String),
+    CardReview(CardReviewState),
 }
 
 impl Message {
@@ -43,6 +45,13 @@ impl Message {
         }
     }
 
+    pub fn new_card_review(state: CardReviewState) -> Self {
+        Self {
+            content: MessageContent::CardReview(state),
+            bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
     fn build_bubble(&self, width: u16) -> Box<dyn Bubble> {
         match &self.content {
             MessageContent::AssistantResponse(s) => Box::new(ChatBubble::new(
@@ -63,6 +72,9 @@ impl Message {
                 Alignment::Right,
                 Flex::End,
             )),
+            MessageContent::CardReview(state) => {
+                Box::new(CardBubble::new(state, width))
+            }
             MessageContent::Info(s) => Box::new(InfoBubble::new(
                 InfoPart {
                     text: s.clone(),
