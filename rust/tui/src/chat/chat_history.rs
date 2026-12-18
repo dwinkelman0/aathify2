@@ -9,7 +9,10 @@ use ratatui::{
     Frame,
 };
 
-use crate::chat::{bubble::Bubble, message::Message};
+use crate::chat::{
+    bubble::{Bubble as _, ChatBubble},
+    message::Message,
+};
 
 /// Gap between adjacent bubbles, in lines. Must match the `spacing` used in `render`.
 const BUBBLE_SPACING: u16 = 1;
@@ -180,14 +183,14 @@ impl ChatHistory {
         let range = self.get_bubble_range(content_area);
 
         // Clone the cached bubbles for the visible window.
-        let bubbles: Vec<Bubble> = range
+        let bubbles: Vec<ChatBubble> = range
             .clone()
             .map(|idx| self.messages[idx].bubble_for(content_area.width))
             .collect();
 
         if !bubbles.is_empty() {
             let mut total_height: u16 = 0;
-            let constrainer = |bubble: &Bubble| {
+            let constrainer = |bubble: &ChatBubble| {
                 total_height += bubble.get_height();
                 let constraint = if total_height > bubble_area.height {
                     Constraint::Min(0)

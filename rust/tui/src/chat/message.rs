@@ -6,7 +6,7 @@ use ratatui::{
     text::Line,
 };
 
-use crate::chat::{bubble::Bubble, wrap_lines::wrap_lines};
+use crate::chat::{bubble::ChatBubble, wrap_lines::wrap_lines};
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -19,7 +19,7 @@ pub struct Message {
     /// the interior mutability. Widths seen in practice are few (terminal
     /// resizes), so no eviction is needed. Messages are append-only, so no
     /// invalidation is needed beyond the width key.
-    bubble_cache: RefCell<HashMap<u16, Bubble>>,
+    bubble_cache: RefCell<HashMap<u16, ChatBubble>>,
 }
 
 /// A single chat message.
@@ -55,15 +55,15 @@ impl Message {
         content.width.min(100)
     }
 
-    fn build_bubble(&self, width: u16) -> Bubble {
+    fn build_bubble(&self, width: u16) -> ChatBubble {
         match &self.content {
-            MessageContent::AssistantResponse(s) => Bubble {
+            MessageContent::AssistantResponse(s) => ChatBubble {
                 lines: wrap_lines(s, width),
                 style: Style::new().bg(Color::Blue).fg(Color::White),
                 alignment: Alignment::Left,
                 flex: Flex::Start,
             },
-            MessageContent::UserRequest(lines) => Bubble {
+            MessageContent::UserRequest(lines) => ChatBubble {
                 lines: lines
                     .iter()
                     .flat_map(|line| wrap_lines(&line.to_string(), width))
@@ -79,7 +79,7 @@ impl Message {
     ///
     /// Repeat calls at an already-seen width return a clone of the cached
     /// bubble without re-running the wrap.
-    pub fn bubble_for(&self, available_width: u16) -> Bubble {
+    pub fn bubble_for(&self, available_width: u16) -> ChatBubble {
         let width = Self::bubble_width(available_width);
         if let Some(cached) = self.bubble_cache.borrow().get(&width) {
             return cached.clone();
@@ -99,7 +99,7 @@ impl Message {
 mod tests {
     use super::*;
 
-    fn rendered_lines(bubble: &Bubble) -> Vec<String> {
+    fn rendered_lines(bubble: &ChatBubble) -> Vec<String> {
         bubble.lines.iter().map(ToString::to_string).collect()
     }
 

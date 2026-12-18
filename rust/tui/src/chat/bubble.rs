@@ -6,29 +6,37 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Widget},
 };
 
+pub trait Bubble {
+    fn get_width(&self) -> u16;
+    fn get_height(&self) -> u16;
+}
+
 /// Ready-to-render message
 #[derive(Debug, Clone)]
-pub struct Bubble {
+pub struct ChatBubble {
     pub lines: Vec<Line<'static>>,
     pub style: Style,
     pub alignment: Alignment,
     pub flex: Flex,
 }
 
-const HORIZONTAL_PADDING: u16 = 3;
-const VERTICAL_PADDING: u16 = 1;
+mod chat {
+    pub(super) const HORIZONTAL_PADDING: u16 = 3;
+    pub(super) const VERTICAL_PADDING: u16 = 1;
+}
 
-impl Bubble {
-    pub fn get_width(&self) -> u16 {
-        self.lines.iter().map(Line::width).max().unwrap_or_default() as u16 + HORIZONTAL_PADDING * 2
+impl Bubble for ChatBubble {
+    fn get_width(&self) -> u16 {
+        self.lines.iter().map(Line::width).max().unwrap_or_default() as u16
+            + chat::HORIZONTAL_PADDING * 2
     }
 
-    pub fn get_height(&self) -> u16 {
-        self.lines.len() as u16 + VERTICAL_PADDING * 2
+    fn get_height(&self) -> u16 {
+        self.lines.len() as u16 + chat::VERTICAL_PADDING * 2
     }
 }
 
-impl Widget for Bubble {
+impl Widget for ChatBubble {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
             .flex(self.flex)
@@ -36,10 +44,10 @@ impl Widget for Bubble {
 
         let block = Block::new()
             .padding(Padding::new(
-                HORIZONTAL_PADDING,
-                HORIZONTAL_PADDING,
-                VERTICAL_PADDING,
-                VERTICAL_PADDING,
+                chat::HORIZONTAL_PADDING,
+                chat::HORIZONTAL_PADDING,
+                chat::VERTICAL_PADDING,
+                chat::VERTICAL_PADDING,
             ))
             .style(self.style);
 
