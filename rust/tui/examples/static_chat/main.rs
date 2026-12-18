@@ -42,6 +42,7 @@ fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     let mut view = ChatView::new(vec![
         Message::new_assistant(GREETING.to_string()),
+        Message::new_info("This is an info message.".to_string()),
         Message::new_user(vec![Line::from("I'm confused ... pls help")]),
     ]);
     loop {

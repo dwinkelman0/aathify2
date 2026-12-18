@@ -28,6 +28,22 @@ pub fn wrap_lines(text: &str, max_width: u16) -> Vec<Line<'static>> {
     lines
 }
 
+pub fn truncate(text: &str, max_width: u16, suffix: Option<&str>) -> String {
+    if let Some(suffix) = suffix {
+        if (text.len() as u16) > max_width {
+            format!(
+                "{}{}",
+                &text[..(max_width as usize - suffix.len() as usize)],
+                suffix
+            )
+        } else {
+            text.to_string()
+        }
+    } else {
+        text[..(text.len().min(max_width as usize))].to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

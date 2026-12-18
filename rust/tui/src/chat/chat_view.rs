@@ -6,7 +6,7 @@ use ratatui::{
 
 use crate::chat::{chat_history::ChatHistory, chat_input::ChatInput, message::Message};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct ChatView {
     history: ChatHistory,
     input: ChatInput,

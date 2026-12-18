@@ -31,7 +31,7 @@ pub enum ScrollState {
     Focused(usize),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct ChatHistory {
     debug_mode: bool,
     messages: Vec<Message>,

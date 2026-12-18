@@ -6,12 +6,11 @@ use ratatui::{
     text::Line,
 };
 
-use crate::chat::bubble::{Bubble, ChatBubble};
+use crate::chat::bubble::{Bubble, ChatBubble, InfoBubble, InfoPart};
 
-#[derive(Debug, Clone)]
 pub struct Message {
     pub content: MessageContent,
-    bubble_cache: RefCell<HashMap<u16, ChatBubble>>,
+    bubble_cache: RefCell<HashMap<u16, Box<dyn Bubble>>>,
 }
 
 /// A single chat message.
@@ -19,6 +18,7 @@ pub struct Message {
 pub enum MessageContent {
     AssistantResponse(String),
     UserRequest(Vec<Line<'static>>),
+    Info(String),
 }
 
 impl Message {
@@ -36,16 +36,23 @@ impl Message {
         }
     }
 
-    fn build_bubble(&self, width: u16) -> ChatBubble {
+    pub fn new_info(text: String) -> Self {
+        Self {
+            content: MessageContent::Info(text),
+            bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn build_bubble(&self, width: u16) -> Box<dyn Bubble> {
         match &self.content {
-            MessageContent::AssistantResponse(s) => ChatBubble::new(
+            MessageContent::AssistantResponse(s) => Box::new(ChatBubble::new(
                 s,
                 width,
                 Style::new().bg(Color::Blue).fg(Color::White),
                 Alignment::Left,
                 Flex::Start,
-            ),
-            MessageContent::UserRequest(lines) => ChatBubble::new(
+            )),
+            MessageContent::UserRequest(lines) => Box::new(ChatBubble::new(
                 lines
                     .iter()
                     .map(|line| line.to_string())
@@ -55,7 +62,15 @@ impl Message {
                 Style::new().bg(Color::Gray).fg(Color::Black),
                 Alignment::Right,
                 Flex::End,
-            ),
+            )),
+            MessageContent::Info(s) => Box::new(InfoBubble::new(
+                InfoPart {
+                    text: s.clone(),
+                    style: Style::new().fg(Color::LightYellow).italic(),
+                },
+                None,
+                width,
+            )),
         }
     }
 
@@ -64,6 +79,6 @@ impl Message {
         let bubble = cache
             .entry(width)
             .or_insert_with(|| self.build_bubble(width));
-        f(bubble)
+        f(bubble.as_ref())
     }
 }
