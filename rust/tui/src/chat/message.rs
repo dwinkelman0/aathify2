@@ -6,10 +6,7 @@ use ratatui::{
     text::Line,
 };
 
-use crate::chat::{
-    bubble::{Bubble, ChatBubble},
-    wrap_lines::wrap_lines,
-};
+use crate::chat::bubble::{Bubble, ChatBubble};
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -41,21 +38,24 @@ impl Message {
 
     fn build_bubble(&self, width: u16) -> ChatBubble {
         match &self.content {
-            MessageContent::AssistantResponse(s) => ChatBubble {
-                lines: wrap_lines(s, width),
-                style: Style::new().bg(Color::Blue).fg(Color::White),
-                alignment: Alignment::Left,
-                flex: Flex::Start,
-            },
-            MessageContent::UserRequest(lines) => ChatBubble {
-                lines: lines
+            MessageContent::AssistantResponse(s) => ChatBubble::new(
+                s,
+                width,
+                Style::new().bg(Color::Blue).fg(Color::White),
+                Alignment::Left,
+                Flex::Start,
+            ),
+            MessageContent::UserRequest(lines) => ChatBubble::new(
+                lines
                     .iter()
-                    .flat_map(|line| wrap_lines(&line.to_string(), width))
-                    .collect(),
-                style: Style::new().bg(Color::Gray).fg(Color::Black),
-                alignment: Alignment::Right,
-                flex: Flex::End,
-            },
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                width,
+                Style::new().bg(Color::Gray).fg(Color::Black),
+                Alignment::Right,
+                Flex::End,
+            ),
         }
     }
 

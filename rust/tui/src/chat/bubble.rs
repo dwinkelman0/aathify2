@@ -6,6 +6,8 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Widget},
 };
 
+use crate::chat::wrap_lines::wrap_lines;
+
 pub trait Bubble {
     fn get_width(&self) -> u16;
     fn get_height(&self) -> u16;
@@ -22,8 +24,30 @@ pub struct ChatBubble {
 }
 
 mod chat {
+    pub(super) const WIDTH_PERCENTAGE: u16 = 60;
     pub(super) const HORIZONTAL_PADDING: u16 = 3;
     pub(super) const VERTICAL_PADDING: u16 = 1;
+}
+
+impl ChatBubble {
+    pub fn new(
+        text: impl Into<String>,
+        width: u16,
+        style: Style,
+        alignment: Alignment,
+        flex: Flex,
+    ) -> Self {
+        Self {
+            lines: wrap_lines(
+                &text.into(),
+                ((width - 2 * chat::HORIZONTAL_PADDING) * chat::WIDTH_PERCENTAGE)
+                    .saturating_div(100),
+            ),
+            style,
+            alignment,
+            flex,
+        }
+    }
 }
 
 impl Bubble for ChatBubble {
