@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::HashMap};
 
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
-    style::Color,
+    style::{Color, Style},
     text::Line,
 };
 
@@ -59,8 +59,7 @@ impl Message {
         match &self.content {
             MessageContent::AssistantResponse(s) => Bubble {
                 lines: wrap_lines(s, width),
-                bg: Color::Blue,
-                fg: Color::White,
+                style: Style::new().bg(Color::Blue).fg(Color::White),
                 alignment: Alignment::Left,
                 flex: Flex::Start,
             },
@@ -69,8 +68,7 @@ impl Message {
                     .iter()
                     .flat_map(|line| wrap_lines(&line.to_string(), width))
                     .collect(),
-                bg: Color::Gray,
-                fg: Color::Black,
+                style: Style::new().bg(Color::Gray).fg(Color::Black),
                 alignment: Alignment::Right,
                 flex: Flex::End,
             },

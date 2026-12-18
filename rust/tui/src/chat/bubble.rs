@@ -1,7 +1,7 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
-    style::{Color, Style},
+    style::Style,
     text::Line,
     widgets::{Block, Padding, Paragraph, Widget},
 };
@@ -10,8 +10,7 @@ use ratatui::{
 #[derive(Debug, Clone)]
 pub struct Bubble {
     pub lines: Vec<Line<'static>>,
-    pub bg: Color,
-    pub fg: Color,
+    pub style: Style,
     pub alignment: Alignment,
     pub flex: Flex,
 }
@@ -42,11 +41,10 @@ impl Widget for Bubble {
                 VERTICAL_PADDING,
                 VERTICAL_PADDING,
             ))
-            .style(Style::new().bg(self.bg));
+            .style(self.style);
 
         let paragraph = Paragraph::new(self.lines)
             .alignment(self.alignment)
-            .style(Style::new().fg(self.fg))
             .block(block);
 
         paragraph.render(content, buf);
