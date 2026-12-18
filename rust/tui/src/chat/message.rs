@@ -6,7 +6,10 @@ use ratatui::{
     text::Line,
 };
 
-use crate::chat::{bubble::ChatBubble, wrap_lines::wrap_lines};
+use crate::chat::{
+    bubble::{Bubble, ChatBubble},
+    wrap_lines::wrap_lines,
+};
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -56,7 +59,7 @@ impl Message {
         }
     }
 
-    pub fn with_bubble<F: FnOnce(&ChatBubble) -> R, R>(&self, width: u16, f: F) -> R {
+    pub fn with_bubble<F: FnOnce(&dyn Bubble) -> R, R>(&self, width: u16, f: F) -> R {
         let mut cache = self.bubble_cache.borrow_mut();
         let bubble = cache
             .entry(width)

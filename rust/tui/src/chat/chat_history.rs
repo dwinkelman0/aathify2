@@ -9,10 +9,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::chat::{
-    bubble::{Bubble as _, ChatBubble},
-    message::Message,
-};
+use crate::chat::message::Message;
 
 /// Gap between adjacent bubbles, in lines. Must match the `spacing` used in `render`.
 const BUBBLE_SPACING: u16 = 1;
@@ -70,7 +67,7 @@ impl ChatHistory {
         let mut used: u16 = 0;
         let mut count = 0;
         for message in iter {
-            let bubble_height = message.with_bubble(rect.width, ChatBubble::get_height);
+            let bubble_height = message.with_bubble(rect.width, |bubble| bubble.get_height());
             let need = bubble_height + if count == 0 { 0 } else { BUBBLE_SPACING };
             if used + need > rect.height {
                 break;
@@ -220,7 +217,7 @@ impl ChatHistory {
             .split(bubble_area);
             for (idx, row) in range.clone().zip(rows.iter()) {
                 self.messages[idx].with_bubble(content_area.width, |bubble| {
-                    frame.render_widget(bubble.clone(), *row);
+                    bubble.render(*row, frame.buffer_mut());
                 });
             }
 

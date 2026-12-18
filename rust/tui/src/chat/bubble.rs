@@ -9,6 +9,7 @@ use ratatui::{
 pub trait Bubble {
     fn get_width(&self) -> u16;
     fn get_height(&self) -> u16;
+    fn render(&self, area: Rect, buf: &mut Buffer);
 }
 
 /// Ready-to-render message
@@ -34,10 +35,8 @@ impl Bubble for ChatBubble {
     fn get_height(&self) -> u16 {
         self.lines.len() as u16 + chat::VERTICAL_PADDING * 2
     }
-}
 
-impl Widget for ChatBubble {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
         let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
             .flex(self.flex)
             .areas(area);
@@ -51,7 +50,7 @@ impl Widget for ChatBubble {
             ))
             .style(self.style);
 
-        let paragraph = Paragraph::new(self.lines)
+        let paragraph = Paragraph::new(self.lines.clone())
             .alignment(self.alignment)
             .block(block);
 
