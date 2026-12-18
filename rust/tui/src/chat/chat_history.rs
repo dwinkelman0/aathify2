@@ -9,6 +9,7 @@ use ratatui::{
     Frame,
 };
 
+use crate::chat::card::{CardReviewState, Rating};
 use crate::chat::message::Message;
 
 /// Gap between adjacent bubbles, in lines. Must match the `spacing` used in `render`.
@@ -55,6 +56,26 @@ impl ChatHistory {
     pub fn push_assistant_message(&mut self, text: String) {
         self.messages.push(Message::new_assistant(text));
         self.scroll_to_bottom();
+    }
+
+    pub fn push_card_review(&mut self, state: CardReviewState) {
+        self.messages.push(Message::new_card_review(state));
+        self.scroll_to_bottom();
+    }
+
+    pub fn grade_current_card(&mut self, rating: Rating) -> bool {
+        if let Some(message) = self.messages.iter_mut().rev().find(|message| {
+            matches!(
+                message.content,
+                crate::chat::message::MessageContent::CardReview(_)
+            )
+        }) {
+            message.grade_card(rating);
+            self.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn scroll_to_bottom(&mut self) {

@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::chat::bubble::{Bubble, CardBubble, ChatBubble, InfoBubble, InfoPart};
-use crate::chat::card::CardReviewState;
+use crate::chat::card::{CardReviewState, Rating};
 
 pub struct Message {
     pub content: MessageContent,
@@ -49,6 +49,20 @@ impl Message {
         Self {
             content: MessageContent::CardReview(state),
             bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn reveal_card(&mut self) {
+        if let MessageContent::CardReview(state) = &mut self.content {
+            state.phase = crate::chat::card::CardReviewPhase::Revealed;
+            self.bubble_cache.borrow_mut().clear();
+        }
+    }
+
+    pub fn grade_card(&mut self, rating: Rating) {
+        if let MessageContent::CardReview(state) = &mut self.content {
+            state.phase = crate::chat::card::CardReviewPhase::Graded(rating);
+            self.bubble_cache.borrow_mut().clear();
         }
     }
 
