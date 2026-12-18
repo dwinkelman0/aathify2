@@ -70,7 +70,7 @@ impl ChatHistory {
         let mut used: u16 = 0;
         let mut count = 0;
         for message in iter {
-            let bubble_height = message.bubble_for(rect.width).get_height();
+            let bubble_height = message.with_bubble(rect.width, ChatBubble::get_height);
             let need = bubble_height + if count == 0 { 0 } else { BUBBLE_SPACING };
             if used + need > rect.height {
                 break;
@@ -182,20 +182,22 @@ impl ChatHistory {
         // Only Bottom and Focused scroll states are possible after this call.
         let range = self.get_bubble_range(content_area);
 
-        // Clone the cached bubbles for the visible window.
-        let bubbles: Vec<ChatBubble> = range
+        // Cache the bubble heights for the visible window.
+        let heights: Vec<u16> = range
             .clone()
-            .map(|idx| self.messages[idx].bubble_for(content_area.width))
-            .collect();
+            .map(|idx| {
+                self.messages[idx].with_bubble(content_area.width, |bubble| bubble.get_height())
+            })
+            .collect_vec();
 
-        if !bubbles.is_empty() {
+        if !heights.is_empty() {
             let mut total_height: u16 = 0;
-            let constrainer = |bubble: &ChatBubble| {
-                total_height += bubble.get_height();
+            let constrainer = |height: u16| {
+                total_height += height;
                 let constraint = if total_height > bubble_area.height {
                     Constraint::Min(0)
                 } else {
-                    Constraint::Length(bubble.get_height())
+                    Constraint::Length(height)
                 };
                 total_height += BUBBLE_SPACING;
                 constraint
@@ -203,20 +205,23 @@ impl ChatHistory {
 
             let rows = match self.scroll {
                 ScrollState::Bottom => {
-                    let mut constraints = bubbles.iter().rev().map(constrainer).collect_vec();
+                    let mut constraints =
+                        heights.iter().rev().copied().map(constrainer).collect_vec();
                     constraints.reverse();
                     Layout::vertical(constraints.clone()).flex(Flex::End)
                 }
                 ScrollState::Focused(_) => {
-                    Layout::vertical(bubbles.iter().map(constrainer)).flex(Flex::Start)
+                    Layout::vertical(heights.iter().copied().map(constrainer)).flex(Flex::Start)
                 }
                 _ => unreachable!("Unexpected scroll state"),
             }
             .spacing(BUBBLE_SPACING)
             .horizontal_margin(HORIZONTAL_MARGIN)
             .split(bubble_area);
-            for (bubble, row) in bubbles.into_iter().zip(rows.iter()) {
-                frame.render_widget(bubble, *row);
+            for (idx, row) in range.clone().zip(rows.iter()) {
+                self.messages[idx].with_bubble(content_area.width, |bubble| {
+                    frame.render_widget(bubble.clone(), *row);
+                });
             }
 
             if self.debug_mode {
@@ -234,8 +239,8 @@ impl ChatHistory {
             let mut total_height: usize = 0;
             for bubble in self.messages.iter() {
                 positions.push(total_height);
-                total_height +=
-                    (bubble.bubble_for(content_area.width).get_height() + BUBBLE_SPACING) as usize;
+                total_height += (bubble.with_bubble(content_area.width, |b| b.get_height())
+                    + BUBBLE_SPACING) as usize;
             }
             (
                 positions,
