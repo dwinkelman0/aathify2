@@ -8,7 +8,11 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{backend::CrosstermBackend, text::Line, Terminal};
+use ratatui::{
+    backend::CrosstermBackend,
+    text::{Line, Text},
+    Terminal,
+};
 use srs_tui::chat::{
     card::{Card, CardReviewPhase, CardReviewState, Rating},
     chat_view::ChatView,
@@ -47,8 +51,8 @@ fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {
 fn sample_card() -> Card {
     Card {
         id: "sample-card".to_string(),
-        front: "What is spaced repetition?".to_string(),
-        back: "A study technique that schedules reviews at increasing intervals.".to_string(),
+        front: Text::from("What is spaced repetition?"),
+        back: Text::from("A study technique that schedules reviews at increasing intervals."),
     }
 }
 

@@ -1,9 +1,14 @@
+use ratatui::text::Text;
+
 /// A flashcard under review.
+///
+/// Front and back are native `Text` so bubbles can wrap them directly
+/// without flattening styles through `String`.
 #[derive(Debug, Clone)]
 pub struct Card {
     pub id: String,
-    pub front: String,
-    pub back: String,
+    pub front: Text<'static>,
+    pub back: Text<'static>,
 }
 
 /// Self-assessed recall quality.

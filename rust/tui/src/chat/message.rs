@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::HashMap};
 use ratatui::{
     layout::{Alignment, Flex},
     style::{Color, Style},
-    text::Line,
+    text::{Line, Text},
 };
 
 use crate::chat::bubble::{Bubble, CardBubble, ChatBubble, InfoBubble, InfoPart};
@@ -17,16 +17,16 @@ pub struct Message {
 /// A single chat message.
 #[derive(Debug, Clone)]
 pub enum MessageContent {
-    AssistantResponse(String),
+    AssistantResponse(Text<'static>),
     UserRequest(Vec<Line<'static>>),
-    Info(String),
+    Info(Line<'static>),
     CardReview(CardReviewState),
 }
 
 impl Message {
-    pub fn new_assistant(text: String) -> Self {
+    pub fn new_assistant(text: impl Into<Text<'static>>) -> Self {
         Self {
-            content: MessageContent::AssistantResponse(text),
+            content: MessageContent::AssistantResponse(text.into()),
             bubble_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -38,9 +38,9 @@ impl Message {
         }
     }
 
-    pub fn new_info(text: String) -> Self {
+    pub fn new_info(line: impl Into<Line<'static>>) -> Self {
         Self {
-            content: MessageContent::Info(text),
+            content: MessageContent::Info(line.into()),
             bubble_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -68,19 +68,15 @@ impl Message {
 
     fn build_bubble(&self, width: u16) -> Box<dyn Bubble> {
         match &self.content {
-            MessageContent::AssistantResponse(s) => Box::new(ChatBubble::new(
-                s,
+            MessageContent::AssistantResponse(text) => Box::new(ChatBubble::new(
+                text.clone(),
                 width,
                 Style::new().bg(Color::Blue).fg(Color::White),
                 Alignment::Left,
                 Flex::Start,
             )),
             MessageContent::UserRequest(lines) => Box::new(ChatBubble::new(
-                lines
-                    .iter()
-                    .map(|line| line.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                lines.clone(),
                 width,
                 Style::new().bg(Color::Gray).fg(Color::Black),
                 Alignment::Right,
@@ -89,9 +85,9 @@ impl Message {
             MessageContent::CardReview(state) => {
                 Box::new(CardBubble::new(state, width))
             }
-            MessageContent::Info(s) => Box::new(InfoBubble::new(
+            MessageContent::Info(line) => Box::new(InfoBubble::new(
                 InfoPart {
-                    text: s.clone(),
+                    line: line.clone(),
                     style: Style::new().fg(Color::LightYellow).italic(),
                 },
                 None,

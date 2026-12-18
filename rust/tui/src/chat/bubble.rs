@@ -2,12 +2,15 @@ use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
     style::{Color, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Padding, Paragraph, Widget},
 };
 
 use crate::chat::card::{CardReviewPhase, CardReviewState, Rating};
-use crate::chat::wrap_lines::{truncate, wrap_lines};
+use crate::chat::wrap_lines::{
+    debug_assert_uniform, divider_line, line_width, max_line_width, pad_line_to_width,
+    truncate_line, uniform_lines, wrap_text,
+};
 
 fn eval_pct(value: u16, percentage: u16) -> u16 {
     (value * percentage).saturating_div(100)
@@ -37,15 +40,18 @@ mod chat {
 impl ChatBubble {
     /// `width` is that of the container in which the bubble resides.
     pub fn new(
-        text: impl Into<String>,
+        text: impl Into<Text<'static>>,
         width: u16,
         style: Style,
         alignment: Alignment,
         flex: Flex,
     ) -> Self {
         let max_width = eval_pct(width - 2 * chat::HORIZONTAL_PADDING, chat::WIDTH_PERCENTAGE);
+        // `uniform_lines` pads every row to the widest row, so short
+        // wrapped rows cannot leave stale glyphs behind.
+        let lines = uniform_lines(wrap_text(&text.into(), max_width));
         Self {
-            lines: wrap_lines(&text.into(), max_width),
+            lines,
             style,
             alignment,
             flex,
@@ -55,8 +61,7 @@ impl ChatBubble {
 
 impl Bubble for ChatBubble {
     fn get_width(&self) -> u16 {
-        self.lines.iter().map(Line::width).max().unwrap_or_default() as u16
-            + chat::HORIZONTAL_PADDING * 2
+        max_line_width(&self.lines) + chat::HORIZONTAL_PADDING * 2
     }
 
     fn get_height(&self) -> u16 {
@@ -64,6 +69,7 @@ impl Bubble for ChatBubble {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
+        debug_assert_uniform(&self.lines);
         let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
             .flex(self.flex)
             .areas(area);
@@ -86,7 +92,7 @@ impl Bubble for ChatBubble {
 }
 
 pub struct InfoPart {
-    pub text: String,
+    pub line: Line<'static>,
     pub style: Style,
 }
 
@@ -107,16 +113,18 @@ mod info {
 impl InfoBubble {
     pub fn new(title: InfoPart, body: Option<InfoPart>, width: u16) -> Self {
         let max_width = eval_pct(width, info::WIDTH_PERCENTAGE).min(info::MAX_WIDTH);
-        let requested_title_width = title.text.len() as u16;
+        let requested_title_width = line_width(&title.line);
         if let Some(_) = &body {
             todo!();
         } else {
             let title_width = requested_title_width
                 .min(info::MAX_TITLE_WIDTH - 2 * info::HORIZONTAL_PADDING)
                 .min(max_width - 2 * info::HORIZONTAL_PADDING);
+            let mut line = truncate_line(&title.line, title_width, Some(info::TRUNCATION_SUFFIX));
+            pad_line_to_width(&mut line, title_width);
             Self {
                 title: InfoPart {
-                    text: truncate(&title.text, title_width, Some(info::TRUNCATION_SUFFIX)),
+                    line,
                     style: title.style,
                 },
                 body,
@@ -127,9 +135,9 @@ impl InfoBubble {
 
 impl Bubble for InfoBubble {
     fn get_width(&self) -> u16 {
-        let title_width = self.title.text.len() as u16 + 2 * info::HORIZONTAL_PADDING;
+        let title_width = line_width(&self.title.line) + 2 * info::HORIZONTAL_PADDING;
         let body_width = if let Some(body) = &self.body {
-            body.text.len() as u16 + 2 * info::HORIZONTAL_PADDING
+            line_width(&body.line) + 2 * info::HORIZONTAL_PADDING
         } else {
             0
         };
@@ -154,7 +162,7 @@ impl Bubble for InfoBubble {
             ))
             .style(self.title.style);
 
-        let paragraph = Paragraph::new(self.title.text.clone())
+        let paragraph = Paragraph::new(self.title.line.clone())
             .alignment(Alignment::Left)
             .block(block);
 
@@ -201,13 +209,6 @@ fn build_label_line(label: &str) -> Line<'static> {
     ))
 }
 
-fn build_divider_line(width: u16) -> Line<'static> {
-    Line::from(Span::styled(
-        "─".repeat(width as usize),
-        card_bubble::divider_style(),
-    ))
-}
-
 fn apply_front_style(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     lines
         .into_iter()
@@ -243,22 +244,25 @@ impl CardBubble {
         let max_width =
             eval_pct(width - 2 * card_bubble::HORIZONTAL_PADDING, card_bubble::WIDTH_PERCENTAGE);
         let mut lines = vec![build_label_line(card_bubble::FRONT_LABEL)];
-        lines.extend(apply_front_style(wrap_lines(&state.card.front, max_width)));
+        lines.extend(apply_front_style(wrap_text(&state.card.front, max_width)));
         match &state.phase {
             CardReviewPhase::Prompting => {}
             CardReviewPhase::Revealed => {
-                lines.push(build_divider_line(max_width));
+                lines.push(divider_line(max_width, card_bubble::divider_style()));
                 lines.push(build_label_line(card_bubble::BACK_LABEL));
-                lines.extend(wrap_lines(&state.card.back, max_width));
+                lines.extend(wrap_text(&state.card.back, max_width));
             }
             CardReviewPhase::Graded(rating) => {
-                lines.push(build_divider_line(max_width));
+                lines.push(divider_line(max_width, card_bubble::divider_style()));
                 lines.push(build_label_line(card_bubble::BACK_LABEL));
-                lines.extend(wrap_lines(&state.card.back, max_width));
-                lines.push(build_divider_line(max_width));
+                lines.extend(wrap_text(&state.card.back, max_width));
+                lines.push(divider_line(max_width, card_bubble::divider_style()));
                 lines.push(build_rating_line(*rating));
             }
         }
+        // `uniform_lines` pads short rows (labels, rating) out to the
+        // divider width, so every row overwrites all of its cells.
+        let lines = uniform_lines(lines);
         Self {
             lines,
             style: card_bubble::base_style(),
@@ -280,8 +284,7 @@ fn render_rating(rating: Rating) -> &'static str {
 
 impl Bubble for CardBubble {
     fn get_width(&self) -> u16 {
-        self.lines.iter().map(Line::width).max().unwrap_or_default() as u16
-            + card_bubble::HORIZONTAL_PADDING * 2
+        max_line_width(&self.lines) + card_bubble::HORIZONTAL_PADDING * 2
     }
 
     fn get_height(&self) -> u16 {
@@ -289,6 +292,7 @@ impl Bubble for CardBubble {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
+        debug_assert_uniform(&self.lines);
         let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
             .flex(Flex::Center)
             .areas(area);
@@ -314,14 +318,16 @@ impl Bubble for CardBubble {
 mod tests {
     use super::*;
     use crate::chat::card::Card;
+    use crate::chat::wrap_lines::line_width;
+    use ratatui::text::Text;
 
     #[test]
     fn prompting_shows_front_only() {
         let state = CardReviewState {
             card: Card {
                 id: "1".to_string(),
-                front: "front text".to_string(),
-                back: "back text".to_string(),
+                front: Text::from("front text"),
+                back: Text::from("back text"),
             },
             phase: CardReviewPhase::Prompting,
         };
@@ -342,5 +348,73 @@ mod tests {
         let revealed_height = CardBubble::new(&revealed, 100).get_height();
         assert_eq!(prompting_height, 2 + card_bubble::VERTICAL_PADDING * 2);
         assert!(revealed_height > prompting_height);
+    }
+
+    #[test]
+    fn tamil_front_and_rating_share_one_width() {
+        let state = CardReviewState {
+            card: Card {
+                id: "1".to_string(),
+                front: Text::from("நன்றி · nanri"),
+                back: Text::from("thank you"),
+            },
+            phase: CardReviewPhase::Graded(Rating::Easy),
+        };
+        let bubble = CardBubble::new(&state, 100);
+        let text = bubble
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("நன்றி · nanri"));
+        assert!(text.contains("Rating: Easy"));
+        // Every row overwrites all of its cells, so short rows like the
+        // rating line cannot leave trailing fragments behind.
+        let widths = bubble
+            .lines
+            .iter()
+            .map(Line::width)
+            .collect::<Vec<_>>();
+        assert!(widths.iter().all(|width| *width == widths[0]));
+    }
+
+    #[test]
+    fn all_bubbles_emit_uniform_width_rows() {
+        // Structural guard: constructors pad, so no bubble can emit a
+        // ragged row even when Tamil combining marks or short labels
+        // make raw char counts diverge from visible cells.
+        let chat = ChatBubble::new(
+            "hi there this is a longer Tamil நன்றி test case here",
+            40,
+            Style::new(),
+            Alignment::Left,
+            Flex::Start,
+        );
+        assert!(chat.lines.len() > 1);
+        let chat_width = line_width(&chat.lines[0]);
+        assert!(chat.lines.iter().map(line_width).all(|w| w == chat_width));
+
+        let state = CardReviewState {
+            card: Card {
+                id: "1".to_string(),
+                front: Text::from("நன்றி · nanri"),
+                back: Text::from("thank you"),
+            },
+            phase: CardReviewPhase::Graded(Rating::Easy),
+        };
+        let card = CardBubble::new(&state, 100);
+        let card_width = line_width(&card.lines[0]);
+        assert!(card.lines.iter().map(line_width).all(|w| w == card_width));
+
+        let info = InfoBubble::new(
+            InfoPart {
+                line: Line::from("நன்றி · nanri"),
+                style: Style::new(),
+            },
+            None,
+            100,
+        );
+        assert_eq!(line_width(&info.title.line) + 2, info.get_width());
     }
 }

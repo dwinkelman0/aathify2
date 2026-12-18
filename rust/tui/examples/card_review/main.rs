@@ -17,6 +17,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Style},
+    text::Text,
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     Frame,
 };
@@ -78,8 +79,8 @@ fn build_tamil_deck() -> Vec<Card> {
         .enumerate()
         .map(|(i, (front, back))| Card {
             id: format!("tamil-{i}"),
-            front: front.to_string(),
-            back: back.to_string(),
+            front: Text::from(front.to_string()),
+            back: Text::from(back.to_string()),
         })
         .collect()
 }
