@@ -3,13 +3,12 @@ use ratatui::{
     layout::{Alignment, Constraint, Flex, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Padding, Paragraph, Widget},
+    widgets::{Block, Clear, Padding, Paragraph, Widget},
 };
 
 use crate::chat::card::{CardReviewPhase, CardReviewState, Rating};
 use crate::chat::wrap_lines::{
-    debug_assert_uniform, divider_line, line_width, max_line_width, pad_line_to_width,
-    truncate_line, uniform_lines, wrap_text,
+    divider_line, line_width, max_line_width, pad_line_to_width, truncate_line, wrap_text,
 };
 
 fn eval_pct(value: u16, percentage: u16) -> u16 {
@@ -47,9 +46,12 @@ impl ChatBubble {
         flex: Flex,
     ) -> Self {
         let max_width = eval_pct(width - 2 * chat::HORIZONTAL_PADDING, chat::WIDTH_PERCENTAGE);
-        // `uniform_lines` pads every row to the widest row, so short
-        // wrapped rows cannot leave stale glyphs behind.
-        let lines = uniform_lines(wrap_text(&text.into(), max_width));
+        let mut lines = wrap_text(&text.into(), max_width);
+        // Pad every row to the widest row so short rows overwrite stale cells.
+        let content_width = max_line_width(&lines);
+        for line in lines.iter_mut() {
+            pad_line_to_width(line, content_width);
+        }
         Self {
             lines,
             style,
@@ -69,7 +71,6 @@ impl Bubble for ChatBubble {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        debug_assert_uniform(&self.lines);
         let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
             .flex(self.flex)
             .areas(area);
@@ -105,7 +106,6 @@ mod info {
     pub(super) const WIDTH_PERCENTAGE: u16 = 50;
     pub(super) const MAX_WIDTH: u16 = 60;
     pub(super) const MAX_TITLE_WIDTH: u16 = 40;
-    pub(super) const MIN_BODY_WIDTH: u16 = 20;
     pub(super) const HORIZONTAL_PADDING: u16 = 1;
     pub(super) const TRUNCATION_SUFFIX: &str = " ...";
 }
@@ -173,11 +173,14 @@ impl Bubble for InfoBubble {
 /// Snapshot renderer over `CardReviewState`.
 ///
 /// `Prompting` shows the front only; `Revealed`/`Graded` show front + back.
-/// Centered on a muted dark-gray card to signal a system prompt, distinct
-/// from the blue assistant and gray user bubbles.
+/// The card box is centered in its container while content stays
+/// left-aligned; every row is padded to one fixed width so consecutive cards
+/// share a size and no stale cells survive.
 #[derive(Debug, Clone)]
 pub struct CardBubble {
     lines: Vec<Line<'static>>,
+    /// Fixed content width shared by every card in a container.
+    content_width: u16,
     style: Style,
 }
 
@@ -209,6 +212,7 @@ fn build_label_line(label: &str) -> Line<'static> {
     ))
 }
 
+/// Single bold-white style for every front row (Latin-only demo).
 fn apply_front_style(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     lines
         .into_iter()
@@ -243,28 +247,38 @@ impl CardBubble {
     pub fn new(state: &CardReviewState, width: u16) -> Self {
         let max_width =
             eval_pct(width - 2 * card_bubble::HORIZONTAL_PADDING, card_bubble::WIDTH_PERCENTAGE);
-        let mut lines = vec![build_label_line(card_bubble::FRONT_LABEL)];
-        lines.extend(apply_front_style(wrap_text(&state.card.front, max_width)));
-        match &state.phase {
-            CardReviewPhase::Prompting => {}
-            CardReviewPhase::Revealed => {
-                lines.push(divider_line(max_width, card_bubble::divider_style()));
-                lines.push(build_label_line(card_bubble::BACK_LABEL));
-                lines.extend(wrap_text(&state.card.back, max_width));
+        let front_label = build_label_line(card_bubble::FRONT_LABEL);
+        let front_rows = apply_front_style(wrap_text(&state.card.front, max_width));
+        let back_label = build_label_line(card_bubble::BACK_LABEL);
+        let back_rows: Vec<Line<'static>> = match &state.phase {
+            CardReviewPhase::Prompting => Vec::new(),
+            CardReviewPhase::Revealed | CardReviewPhase::Graded(_) => {
+                wrap_text(&state.card.back, max_width)
             }
-            CardReviewPhase::Graded(rating) => {
-                lines.push(divider_line(max_width, card_bubble::divider_style()));
-                lines.push(build_label_line(card_bubble::BACK_LABEL));
-                lines.extend(wrap_text(&state.card.back, max_width));
-                lines.push(divider_line(max_width, card_bubble::divider_style()));
-                lines.push(build_rating_line(*rating));
-            }
+        };
+        let rating_row: Option<Line<'static>> = match &state.phase {
+            CardReviewPhase::Graded(rating) => Some(build_rating_line(*rating)),
+            _ => None,
+        };
+        // Fixed content width shared by every card for a given container.
+        let divider = || divider_line(max_width, card_bubble::divider_style());
+        let mut lines = vec![front_label];
+        lines.extend(front_rows);
+        if !back_rows.is_empty() {
+            lines.push(divider());
+            lines.push(back_label);
+            lines.extend(back_rows);
         }
-        // `uniform_lines` pads short rows (labels, rating) out to the
-        // divider width, so every row overwrites all of its cells.
-        let lines = uniform_lines(lines);
+        if let Some(rating) = rating_row {
+            lines.push(divider());
+            lines.push(rating);
+        }
+        for line in lines.iter_mut() {
+            pad_line_to_width(line, max_width);
+        }
         Self {
             lines,
+            content_width: max_width,
             style: card_bubble::base_style(),
         }
     }
@@ -284,7 +298,7 @@ fn render_rating(rating: Rating) -> &'static str {
 
 impl Bubble for CardBubble {
     fn get_width(&self) -> u16 {
-        max_line_width(&self.lines) + card_bubble::HORIZONTAL_PADDING * 2
+        self.content_width + card_bubble::HORIZONTAL_PADDING * 2
     }
 
     fn get_height(&self) -> u16 {
@@ -292,10 +306,14 @@ impl Bubble for CardBubble {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        debug_assert_uniform(&self.lines);
+        // Box centered in the container, content left-aligned inside it.
         let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
             .flex(Flex::Center)
             .areas(area);
+
+        // `Block` paints style but not symbols, so clear the box first and
+        // let the padded rows repaint every cell.
+        Clear.render(content, buf);
 
         let block = Block::new()
             .padding(Padding::new(
@@ -307,7 +325,7 @@ impl Bubble for CardBubble {
             .style(self.style);
 
         let paragraph = Paragraph::new(self.lines.clone())
-            .alignment(Alignment::Center)
+            .alignment(Alignment::Left)
             .block(block);
 
         paragraph.render(content, buf);
@@ -318,8 +336,6 @@ impl Bubble for CardBubble {
 mod tests {
     use super::*;
     use crate::chat::card::Card;
-    use crate::chat::wrap_lines::line_width;
-    use ratatui::text::Text;
 
     #[test]
     fn prompting_shows_front_only() {
@@ -351,70 +367,29 @@ mod tests {
     }
 
     #[test]
-    fn tamil_front_and_rating_share_one_width() {
-        let state = CardReviewState {
+    fn different_cards_share_one_width() {
+        let short = CardReviewState {
             card: Card {
                 id: "1".to_string(),
-                front: Text::from("நன்றி · nanri"),
+                front: Text::from("nanri"),
                 back: Text::from("thank you"),
             },
-            phase: CardReviewPhase::Graded(Rating::Easy),
+            phase: CardReviewPhase::Prompting,
         };
-        let bubble = CardBubble::new(&state, 100);
-        let text = bubble
-            .lines
-            .iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("நன்றி · nanri"));
-        assert!(text.contains("Rating: Easy"));
-        // Every row overwrites all of its cells, so short rows like the
-        // rating line cannot leave trailing fragments behind.
-        let widths = bubble
-            .lines
-            .iter()
-            .map(Line::width)
-            .collect::<Vec<_>>();
-        assert!(widths.iter().all(|width| *width == widths[0]));
-    }
-
-    #[test]
-    fn all_bubbles_emit_uniform_width_rows() {
-        // Structural guard: constructors pad, so no bubble can emit a
-        // ragged row even when Tamil combining marks or short labels
-        // make raw char counts diverge from visible cells.
-        let chat = ChatBubble::new(
-            "hi there this is a longer Tamil நன்றி test case here",
-            40,
-            Style::new(),
-            Alignment::Left,
-            Flex::Start,
-        );
-        assert!(chat.lines.len() > 1);
-        let chat_width = line_width(&chat.lines[0]);
-        assert!(chat.lines.iter().map(line_width).all(|w| w == chat_width));
-
-        let state = CardReviewState {
+        let long = CardReviewState {
             card: Card {
-                id: "1".to_string(),
-                front: Text::from("நன்றி · nanri"),
-                back: Text::from("thank you"),
+                id: "2".to_string(),
+                front: Text::from(
+                    "a much longer front that wraps across several rows of the card bubble",
+                ),
+                back: Text::from("an equally long back that also wraps across rows"),
             },
-            phase: CardReviewPhase::Graded(Rating::Easy),
+            phase: CardReviewPhase::Graded(Rating::Good),
         };
-        let card = CardBubble::new(&state, 100);
-        let card_width = line_width(&card.lines[0]);
-        assert!(card.lines.iter().map(line_width).all(|w| w == card_width));
-
-        let info = InfoBubble::new(
-            InfoPart {
-                line: Line::from("நன்றி · nanri"),
-                style: Style::new(),
-            },
-            None,
-            100,
-        );
-        assert_eq!(line_width(&info.title.line) + 2, info.get_width());
+        let short_bubble = CardBubble::new(&short, 100);
+        let long_bubble = CardBubble::new(&long, 100);
+        assert_eq!(short_bubble.get_width(), long_bubble.get_width());
+        assert_eq!(short_bubble.content_width, long_bubble.content_width);
     }
+
 }

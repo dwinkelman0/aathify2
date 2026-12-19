@@ -59,28 +59,33 @@ struct App {
     dialog_open: bool,
 }
 
+/// Demo deck with English fronts for recall (prototype).
+///
+/// Tamil script is dropped for now to avoid terminal shaping issues;
+/// fronts are single-line ASCII English glosses, backs are ASCII
+/// transliterations to recall.
 fn build_tamil_deck() -> Vec<Card> {
     let words = [
-        ("வணக்கம் · vaṇakkam", "hello"),
-        ("நன்றி · naṉṟi", "thank you"),
-        ("தண்ணீர் · taṇṇīr", "water"),
-        ("வீடு · vīṭu", "house"),
-        ("புத்தகம் · puttakam", "book"),
-        ("நண்பன் · naṇpaṉ", "friend"),
-        ("சாப்பாடு · cāppāṭu", "food / meal"),
-        ("பள்ளி · paḷḷi", "school"),
-        ("மரம் · maram", "tree"),
-        ("பூனை · pūṉai", "cat"),
-        ("நாய் · nāy", "dog"),
-        ("சந்தோஷம் · cantōṣam", "happiness"),
+        ("vannakkam", "hello"),
+        ("nanri", "thank you"),
+        ("tanniir", "water"),
+        ("viidu", "house"),
+        ("puttakam", "book"),
+        ("nanpan", "friend"),
+        ("caappaadu", "food / meal"),
+        ("palli", "school"),
+        ("maram", "tree"),
+        ("puunai", "cat"),
+        ("naay", "dog"),
+        ("cantoosam", "happiness"),
     ];
     words
         .iter()
         .enumerate()
-        .map(|(i, (front, back))| Card {
+        .map(|(i, (translit, english))| Card {
             id: format!("tamil-{i}"),
-            front: Text::from(front.to_string()),
-            back: Text::from(back.to_string()),
+            front: Text::from(english.to_string()),
+            back: Text::from(translit.to_string()),
         })
         .collect()
 }
