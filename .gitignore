@@ -15,3 +15,4 @@ rust/db/target/
 
 # Local env overrides
 .env
+keys.env

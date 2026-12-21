@@ -13,6 +13,8 @@ crossterm.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+async-openai = { version = "0.43", features = ["chat-completion"] }
+futures = "0.3"
 itertools = "0.16.0"
 ratatui-textarea = "0.9.5"
 ratatui-widgets = "0.3.2"

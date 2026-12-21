@@ -71,6 +71,10 @@ impl ChatHistory {
         self.push_message(Message::new_assistant(text));
     }
 
+    pub fn push_info_message(&mut self, text: String) {
+        self.push_message(Message::new_info(text));
+    }
+
     pub fn push_card_review(&mut self, state: CardReviewState) {
         self.push_message(Message::new_card_review(state));
     }
@@ -109,6 +113,18 @@ impl ChatHistory {
         {
             message.finish_streaming();
             self.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fail the streaming message with `id`: finish it, then post `error`
+    /// as an info bubble right below the finished stream. Returns false —
+    /// pushing nothing — when no message with `id` is streaming-active.
+    pub fn fail_streaming(&mut self, id: MessageId, error: impl Into<String>) -> bool {
+        if self.finish_streaming(id) {
+            self.push_info_message(error.into());
             true
         } else {
             false
@@ -452,6 +468,40 @@ mod tests {
         assert_eq!(stream_text(&history, second), "world!");
         assert!(history.finish_streaming(second));
         assert!(!history.finish_streaming(second));
+    }
+
+    #[test]
+    fn fail_streaming_finishes_and_posts_error_below() {
+        let mut history = ChatHistory::new([Message::new_assistant("hello".to_string())]);
+        let id = history.push_streaming_message();
+        assert!(history.append_to_streaming(id, "partial"));
+
+        assert!(history.fail_streaming(id, "boom"));
+
+        let failed = history
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .expect("failed stream still in history");
+        assert!(!failed.is_streaming_active());
+        assert!(!history.append_to_streaming(id, "late"));
+        assert!(!history.finish_streaming(id));
+
+        match &history.messages.last().expect("error bubble").content {
+            crate::chat::message::MessageContent::Info(line) => {
+                let text = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.to_string())
+                    .collect::<String>();
+                assert!(text.contains("boom"));
+            }
+            other => panic!("expected an Info message, got {other:?}"),
+        }
+
+        let count = history.messages.len();
+        assert!(!history.fail_streaming(9999, "ignored"));
+        assert_eq!(history.messages.len(), count);
     }
 
     #[test]
