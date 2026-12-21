@@ -1,13 +1,9 @@
 use std::{cell::RefCell, collections::HashMap};
 
-use ratatui::{
-    layout::{Alignment, Flex},
-    style::{Color, Style},
-    text::{Line, Span, Text},
-};
+use ratatui::text::{Line, Span, Text};
 
 use crate::chat::bubble::{
-    Bubble, CardBubble, ChatBubble, InfoBubble, InfoPart, ReplyBubble, StreamingBubble,
+    Bubble, CardBubble, ChatBubble, InfoBubble, ReplyBubble, StreamingBubble,
 };
 use crate::chat::card::{Card, CardReviewState, Rating};
 
@@ -172,20 +168,12 @@ impl Message {
 
     fn build_bubble(&self, width: u16) -> Box<dyn Bubble> {
         match &self.content {
-            MessageContent::AssistantResponse(text) => Box::new(ChatBubble::new(
-                text.clone(),
-                width,
-                Style::new().bg(Color::Blue).fg(Color::White),
-                Alignment::Left,
-                Flex::Start,
-            )),
-            MessageContent::UserRequest(lines) => Box::new(ChatBubble::new(
-                lines.clone(),
-                width,
-                Style::new().bg(Color::Gray).fg(Color::Black),
-                Alignment::Right,
-                Flex::End,
-            )),
+            MessageContent::AssistantResponse(text) => {
+                Box::new(ChatBubble::new_assistant(text.clone(), width))
+            }
+            MessageContent::UserRequest(lines) => {
+                Box::new(ChatBubble::new_user(lines.clone(), width))
+            }
             MessageContent::CardReview(state) => Box::new(CardBubble::new(state, width)),
             MessageContent::CardQuestion { card, question } => {
                 Box::new(ReplyBubble::new(card, question, width))
@@ -193,13 +181,7 @@ impl Message {
             MessageContent::Streaming { text, active } => {
                 Box::new(StreamingBubble::new(text, *active, width))
             }
-            MessageContent::Info(line) => Box::new(InfoBubble::new(
-                InfoPart {
-                    line: line.clone(),
-                    style: Style::new().fg(Color::LightYellow).italic(),
-                },
-                width,
-            )),
+            MessageContent::Info(line) => Box::new(InfoBubble::new(line.clone(), width)),
         }
     }
 

@@ -88,7 +88,39 @@ pub struct ChatBubble {
     flex: Flex,
 }
 
+mod assistant {
+    use super::*;
+    pub(super) fn style() -> Style {
+        Style::new().bg(Color::Blue).fg(Color::White)
+    }
+    pub(super) const ALIGNMENT: Alignment = Alignment::Left;
+    pub(super) const FLEX: Flex = Flex::Start;
+}
+
+mod user {
+    use super::*;
+    pub(super) fn style() -> Style {
+        Style::new().bg(Color::Gray).fg(Color::Black)
+    }
+    pub(super) const ALIGNMENT: Alignment = Alignment::Right;
+    pub(super) const FLEX: Flex = Flex::End;
+}
+
 impl ChatBubble {
+    pub fn new_assistant(text: impl Into<Text<'static>>, width: u16) -> Self {
+        Self::new(
+            text,
+            width,
+            assistant::style(),
+            assistant::ALIGNMENT,
+            assistant::FLEX,
+        )
+    }
+
+    pub fn new_user(lines: Vec<Line<'static>>, width: u16) -> Self {
+        Self::new(lines, width, user::style(), user::ALIGNMENT, user::FLEX)
+    }
+
     /// `width` is that of the container in which the bubble resides.
     pub fn new(
         text: impl Into<Text<'static>>,
@@ -152,16 +184,14 @@ pub struct StreamingBubble {
 
 mod streaming {
     use super::*;
-    pub(super) fn base_style() -> Style {
-        Style::new().bg(Color::Blue).fg(Color::White)
-    }
     /// Italic marks the snapshot as still in progress; finished
     /// snapshots render upright like a plain assistant reply.
     pub(super) fn active_style(active: bool) -> Style {
+        let base = super::assistant::style();
         if active {
-            base_style().add_modifier(Modifier::ITALIC)
+            base.add_modifier(Modifier::ITALIC)
         } else {
-            base_style()
+            base
         }
     }
 }
@@ -209,43 +239,37 @@ impl Bubble for StreamingBubble {
     }
 }
 
-pub struct InfoPart {
-    pub line: Line<'static>,
-    pub style: Style,
-}
-
 pub struct InfoBubble {
-    title: InfoPart,
+    title: Line<'static>,
 }
 
 mod info {
+    use super::*;
     pub(super) const WIDTH_PERCENTAGE: u16 = 50;
     pub(super) const MAX_WIDTH: u16 = 60;
     pub(super) const MAX_TITLE_WIDTH: u16 = 40;
     pub(super) const HORIZONTAL_PADDING: u16 = 1;
     pub(super) const TRUNCATION_SUFFIX: &str = " ...";
+    pub(super) fn style() -> Style {
+        Style::new().fg(Color::LightYellow).italic()
+    }
 }
 
 impl InfoBubble {
-    pub fn new(title: InfoPart, width: u16) -> Self {
+    pub fn new(line: Line<'static>, width: u16) -> Self {
         let max_width = eval_pct(width, info::WIDTH_PERCENTAGE).min(info::MAX_WIDTH);
-        let title_width = line_width(&title.line)
+        let title_width = line_width(&line)
             .min(info::MAX_TITLE_WIDTH - 2 * info::HORIZONTAL_PADDING)
             .min(max_width - 2 * info::HORIZONTAL_PADDING);
-        let mut line = truncate_line(&title.line, title_width, Some(info::TRUNCATION_SUFFIX));
+        let mut line = truncate_line(&line, title_width, Some(info::TRUNCATION_SUFFIX));
         pad_line_to_width(&mut line, title_width);
-        Self {
-            title: InfoPart {
-                line,
-                style: title.style,
-            },
-        }
+        Self { title: line }
     }
 }
 
 impl Bubble for InfoBubble {
     fn get_width(&self) -> u16 {
-        bubble_width(line_width(&self.title.line), info::HORIZONTAL_PADDING)
+        bubble_width(line_width(&self.title), info::HORIZONTAL_PADDING)
     }
 
     fn get_height(&self) -> u16 {
@@ -258,10 +282,10 @@ impl Bubble for InfoBubble {
             buf,
             self.get_width(),
             Flex::Start,
-            self.title.style,
+            info::style(),
             info::HORIZONTAL_PADDING,
             0,
-            vec![self.title.line.clone()],
+            vec![self.title.clone()],
             Alignment::Left,
             false,
         );
@@ -387,9 +411,6 @@ mod reply {
     pub(super) const MIN_CONTENT_WIDTH: u16 = 10;
     pub(super) const BAR: &str = "┃ ";
     pub(super) const TRUNCATION_SUFFIX: &str = " ...";
-    pub(super) fn base_style() -> Style {
-        Style::new().bg(Color::Gray).fg(Color::Black)
-    }
     pub(super) fn bar_style() -> Style {
         Style::new().fg(Color::DarkGray).bold()
     }
@@ -444,7 +465,7 @@ impl ReplyBubble {
         Self {
             lines,
             content_width,
-            style: reply::base_style(),
+            style: user::style(),
         }
     }
 }

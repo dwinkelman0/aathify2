@@ -41,7 +41,7 @@ impl ChatView {
                     ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift => self
                         .input
                         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
-                    _ => todo!(),
+                    _ => {}
                 },
                 _ => self.input.handle_key(key),
             },

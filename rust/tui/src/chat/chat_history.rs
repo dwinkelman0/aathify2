@@ -3,9 +3,8 @@ use std::ops::Range;
 use itertools::Itertools as _;
 use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
-    style::Style,
     text::Line,
-    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState},
     Frame,
 };
 
@@ -34,7 +33,6 @@ pub enum ScrollState {
 
 #[derive(Default)]
 pub struct ChatHistory {
-    debug_mode: bool,
     messages: Vec<Message>,
     scroll: ScrollState,
     next_id: MessageId,
@@ -43,7 +41,6 @@ pub struct ChatHistory {
 impl ChatHistory {
     pub fn new(messages: impl IntoIterator<Item = Message>) -> Self {
         let mut history = Self {
-            debug_mode: true,
             messages: Vec::new(),
             scroll: ScrollState::Bottom,
             next_id: 1,
@@ -257,15 +254,7 @@ impl ChatHistory {
         let [content_area, gutter_area] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
-        let [bubble_area, debug_area] = Layout::vertical([
-            Constraint::Min(0),
-            if self.debug_mode {
-                Constraint::Length(1)
-            } else {
-                Constraint::Length(0)
-            },
-        ])
-        .areas(content_area);
+        let bubble_area = content_area;
 
         // Only Bottom and Focused scroll states are possible after this call.
         let range = self.get_bubble_range(content_area);
@@ -297,10 +286,9 @@ impl ChatHistory {
                     constraints.reverse();
                     Layout::vertical(constraints.clone()).flex(Flex::End)
                 }
-                ScrollState::Focused(_) => {
+                ScrollState::Focused(_) | ScrollState::UpFromBottom(_) => {
                     Layout::vertical(heights.iter().copied().map(constrainer)).flex(Flex::Start)
                 }
-                _ => unreachable!("Unexpected scroll state"),
             }
             .spacing(BUBBLE_SPACING)
             .horizontal_margin(HORIZONTAL_MARGIN)
@@ -309,14 +297,6 @@ impl ChatHistory {
                 self.messages[idx].with_bubble(content_area.width, |bubble| {
                     bubble.render(*row, frame.buffer_mut());
                 });
-            }
-
-            if self.debug_mode {
-                frame.render_widget(
-                    Paragraph::new(format!("Debug: {:?}; Bubbles: {:?}", self.scroll, range))
-                        .style(Style::new().italic()),
-                    debug_area,
-                );
             }
         }
 
@@ -336,9 +316,10 @@ impl ChatHistory {
         };
 
         let position = match self.scroll {
-            ScrollState::Bottom => content_length.saturating_sub(viewport_height),
+            ScrollState::Bottom | ScrollState::UpFromBottom(_) => {
+                content_length.saturating_sub(viewport_height)
+            }
             ScrollState::Focused(n) => bubble_starting_positions.get(n).copied().unwrap_or(0),
-            _ => unreachable!("Unexpected scroll state"),
         };
 
         frame.render_stateful_widget(
