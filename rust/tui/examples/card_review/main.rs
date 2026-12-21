@@ -56,6 +56,7 @@ struct App {
     mode: Mode,
     deck: Vec<Card>,
     deck_pos: usize,
+    current: Card,
     dialog_open: bool,
 }
 
@@ -97,7 +98,7 @@ impl App {
         let mut history = ChatHistory::new([
             Message::new_assistant(GREETING.to_string()),
             Message::new_card_review(CardReviewState {
-                card: first,
+                card: first.clone(),
                 phase: CardReviewPhase::Prompting,
             }),
         ]);
@@ -106,14 +107,16 @@ impl App {
             history,
             input: ChatInput::default(),
             mode: Mode::Review,
-            deck,
             deck_pos: 1,
+            current: first.clone(),
+            deck,
             dialog_open: false,
         }
     }
 
     fn push_next_card(&mut self) {
         let card = self.deck[self.deck_pos % self.deck.len()].clone();
+        self.current = card.clone();
         self.deck_pos = self.deck_pos.wrapping_add(1);
         self.history.push_card_review(CardReviewState {
             card,
@@ -161,9 +164,19 @@ impl App {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        self.history.submit_user_message(lines);
+        if self.mode == Mode::CardHelp {
+            self.ask_question_about_current_card(Text::from(question.clone()));
+        } else {
+            self.history.submit_user_message(lines);
+        }
         self.history
             .push_assistant_message(format!("Good question about {question:?}. Let's keep reviewing after this."));
+    }
+
+    /// Push a quoted iMessage-style reply about the card under review.
+    fn ask_question_about_current_card(&mut self, question: Text<'static>) {
+        self.history
+            .push_card_question(self.current.clone(), question);
     }
 
     /// Handle a key event. Returns true when the app should quit.

@@ -296,6 +296,98 @@ fn render_rating(rating: Rating) -> &'static str {
     }
 }
 
+/// iMessage-style reply bubble for asking a question about a card.
+///
+/// Small quoted card context block on top (left gray bar + dimmed
+/// single-line truncated front/back excerpt), then the question text below
+/// in a chat-like body. Shrink-wraps its content up to the 60% container
+/// cap; every row is padded to the content width so no stale cells survive.
+#[derive(Debug, Clone)]
+pub struct ReplyBubble {
+    lines: Vec<Line<'static>>,
+    content_width: u16,
+    style: Style,
+}
+
+mod reply {
+    use super::*;
+    pub(super) const WIDTH_PERCENTAGE: u16 = 60;
+    pub(super) const HORIZONTAL_PADDING: u16 = 3;
+    pub(super) const VERTICAL_PADDING: u16 = 1;
+    pub(super) const MIN_CONTENT_WIDTH: u16 = 10;
+    pub(super) const BAR: &str = "┃ ";
+    pub(super) const TRUNCATION_SUFFIX: &str = " ...";
+    pub(super) fn base_style() -> Style {
+        Style::new().bg(Color::Gray).fg(Color::Black)
+    }
+    pub(super) fn bar_style() -> Style {
+        Style::new().fg(Color::DarkGray).bold()
+    }
+    pub(super) fn quote_style() -> Style {
+        Style::new().fg(Color::DarkGray).italic()
+    }
+    pub(super) fn divider_style() -> Style {
+        Style::new().fg(Color::DarkGray)
+    }
+}
+
+fn single_line_excerpt(text: &Text<'_>, width: u16) -> Line<'static> {
+    let joined = text
+        .lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let raw = Line::from(joined).patch_style(reply::quote_style());
+    truncate_line(&raw, width, Some(reply::TRUNCATION_SUFFIX))
+}
+
+fn build_quote_line(text: &Text<'_>, width: u16) -> Line<'static> {
+    let bar = Span::styled(reply::BAR.to_string(), reply::bar_style());
+    let mut excerpt = single_line_excerpt(text, width);
+    let mut spans = vec![bar];
+    spans.append(&mut excerpt.spans);
+    Line::from(spans)
+}
+
+impl ReplyBubble {
+    /// `width` is that of the container in which the bubble resides.
+    ///
+    /// Shrink-wraps: the box hugs the widest of the quoted excerpts and the
+    /// wrapped question rows, capped at the 60% container share.
+    pub fn new(
+        card: &crate::chat::card::Card,
+        question: &Text<'static>,
+        width: u16,
+    ) -> Self {
+        let max_width =
+            eval_pct(width - 2 * reply::HORIZONTAL_PADDING, reply::WIDTH_PERCENTAGE);
+        let quote_width = max_width.saturating_sub(2);
+        let quote_lines = vec![
+            build_quote_line(&card.front, quote_width),
+            build_quote_line(&card.back, quote_width),
+        ];
+        let question_rows = wrap_text(question, max_width);
+        let mut measured: Vec<Line<'static>> = Vec::new();
+        measured.extend(quote_lines.iter().cloned());
+        measured.extend(question_rows.iter().cloned());
+        let content_width = max_line_width(&measured)
+            .max(reply::MIN_CONTENT_WIDTH)
+            .min(max_width);
+        let mut lines = quote_lines;
+        lines.push(divider_line(content_width, reply::divider_style()));
+        lines.extend(question_rows);
+        for line in lines.iter_mut() {
+            pad_line_to_width(line, content_width);
+        }
+        Self {
+            lines,
+            content_width,
+            style: reply::base_style(),
+        }
+    }
+}
+
 impl Bubble for CardBubble {
     fn get_width(&self) -> u16 {
         self.content_width + card_bubble::HORIZONTAL_PADDING * 2
@@ -326,6 +418,42 @@ impl Bubble for CardBubble {
 
         let paragraph = Paragraph::new(self.lines.clone())
             .alignment(Alignment::Left)
+            .block(block);
+
+        paragraph.render(content, buf);
+    }
+}
+
+impl Bubble for ReplyBubble {
+    fn get_width(&self) -> u16 {
+        self.content_width + reply::HORIZONTAL_PADDING * 2
+    }
+
+    fn get_height(&self) -> u16 {
+        self.lines.len() as u16 + reply::VERTICAL_PADDING * 2
+    }
+
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        // User-side bubble: pinned end, question right-aligned inside it.
+        let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
+            .flex(Flex::End)
+            .areas(area);
+
+        // `Block` paints style but not symbols, so clear the box first and
+        // let the padded rows repaint every cell.
+        Clear.render(content, buf);
+
+        let block = Block::new()
+            .padding(Padding::new(
+                reply::HORIZONTAL_PADDING,
+                reply::HORIZONTAL_PADDING,
+                reply::VERTICAL_PADDING,
+                reply::VERTICAL_PADDING,
+            ))
+            .style(self.style);
+
+        let paragraph = Paragraph::new(self.lines.clone())
+            .alignment(Alignment::Right)
             .block(block);
 
         paragraph.render(content, buf);
@@ -390,6 +518,25 @@ mod tests {
         let long_bubble = CardBubble::new(&long, 100);
         assert_eq!(short_bubble.get_width(), long_bubble.get_width());
         assert_eq!(short_bubble.content_width, long_bubble.content_width);
+    }
+
+    #[test]
+    fn reply_quotes_card_and_question() {
+        let card = Card {
+            id: "1".to_string(),
+            front: Text::from("hello"),
+            back: Text::from("vannakkam"),
+        };
+        let bubble = ReplyBubble::new(&card, &Text::from("how do I pronounce this?"), 100);
+        let text = bubble
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("hello"), "quote must reference card front");
+        assert!(text.contains("vannakkam"), "quote must reference card back");
+        assert!(text.contains("how do I pronounce this?"));
     }
 
 }

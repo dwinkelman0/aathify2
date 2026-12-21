@@ -63,6 +63,16 @@ impl ChatHistory {
         self.scroll_to_bottom();
     }
 
+    pub fn push_card_question(
+        &mut self,
+        card: crate::chat::card::Card,
+        question: impl Into<ratatui::text::Text<'static>>,
+    ) {
+        self.messages
+            .push(Message::new_card_question(card, question));
+        self.scroll_to_bottom();
+    }
+
     pub fn grade_current_card(&mut self, rating: Rating) -> bool {
         if let Some(message) = self.messages.iter_mut().rev().find(|message| {
             matches!(
