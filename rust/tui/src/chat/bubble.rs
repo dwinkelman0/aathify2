@@ -1020,7 +1020,7 @@ mod tests {
         let short = CardReviewState {
             card: Card {
                 id: "1".to_string(),
-                front: Text::from("nanri"),
+                front: Text::from("naṉṟi"),
                 back: Text::from("thank you"),
             },
             phase: crate::chat::card::CardReviewPhase::Prompting,
@@ -1157,7 +1157,7 @@ mod tests {
         let card = Card {
             id: "1".to_string(),
             front: Text::from("hello"),
-            back: Text::from("vannakkam"),
+            back: Text::from("vaṇakkam"),
         };
         let bubble = ReplyBubble::new(&card, &Text::from("how do I pronounce this?"), 100);
         let text = bubble
@@ -1167,7 +1167,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("hello"), "quote must reference card front");
-        assert!(text.contains("vannakkam"), "quote must reference card back");
+        assert!(text.contains("vaṇakkam"), "quote must reference card back");
         assert!(text.contains("how do I pronounce this?"));
         // Quote styling matches the proposal bubble: LightBlue CARD chip,
         // LightBlue bar, black normal-weight quoted text.
@@ -1393,7 +1393,7 @@ mod tests {
             PostActionChoice::SuggestAnother,
         ] {
             let bubble = ContinuePromptBubble::new(
-                "Card 'appa' added to tamil-vocab",
+                "Card 'appā' added to tamil-vocab",
                 "SUGGEST ANOTHER CARD",
                 selection,
                 None,
@@ -1402,7 +1402,7 @@ mod tests {
             let text = bubble_text(&bubble);
             assert!(text.contains(" DONE "), "DONE chip must render: {text}");
             assert!(
-                text.contains("Card 'appa' added to tamil-vocab"),
+                text.contains("Card 'appā' added to tamil-vocab"),
                 "summary must render: {text}"
             );
             assert!(text.contains("[ CONTINUE REVIEW ]"), "{text}");

@@ -154,24 +154,25 @@ const DECK_NAME: &str = "tamil-vocab";
 const DECK_DESCRIPTION: &str = "Everyday spoken Tamil (kotuntamil) tuned to the Madurai \
     dialect: greetings, family, and daily conversation. Learning goal: \
     handle ordinary conversations in Madurai Tamil. Cards are English \
-    front, transliteration back.";
+    front, ISO 15919 transliteration back.";
 
-/// Seed pairs (transliteration, english gloss) for the demo deck. Fronts are
-/// single-line ASCII English glosses to recall, backs are ASCII
-/// transliterations; Tamil script is dropped to avoid terminal shaping issues.
+/// Seed pairs (ISO 15919 transliteration, english gloss) for the demo
+/// deck. Fronts are single-line ASCII English glosses to recall, backs
+/// are ISO 15919 romanizations; Tamil script is dropped to avoid
+/// terminal shaping issues.
 const TAMIL_VOCAB: [(&str, &str); 12] = [
-    ("vannakkam", "hello"),
-    ("nanri", "thank you"),
-    ("tanniir", "water"),
-    ("viidu", "house"),
+    ("vaṇakkam", "hello"),
+    ("naṉṟi", "thank you"),
+    ("taṇṇīr", "water"),
+    ("vīṭu", "house"),
     ("puttakam", "book"),
-    ("nanpan", "friend"),
-    ("caappaadu", "food / meal"),
-    ("palli", "school"),
+    ("naṇpaṉ", "friend"),
+    ("cāppāṭu", "food / meal"),
+    ("paḷḷi", "school"),
     ("maram", "tree"),
-    ("puunai", "cat"),
-    ("naay", "dog"),
-    ("cantoosam", "happiness"),
+    ("pūṉai", "cat"),
+    ("nāy", "dog"),
+    ("cantōṣam", "happiness"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2269,12 +2270,12 @@ mod tests {
             DeckCard {
                 id: card_id,
                 front: "father".to_string(),
-                back: "appa".to_string(),
+                back: "appā".to_string(),
             },
             DeckCard {
                 id: Uuid::nil(),
                 front: "hello".to_string(),
-                back: "vannakkam".to_string(),
+                back: "vaṇakkam".to_string(),
             },
         ];
         let context = build_session_context(&decks, &decks[0], &cards);
@@ -2288,11 +2289,11 @@ mod tests {
         );
         assert!(context.contains("Active deck: tamil-vocab"), "{context}");
         assert!(
-            context.contains("- front \"father\" / back \"appa\""),
+            context.contains("- front \"father\" / back \"appā\""),
             "{context}"
         );
         assert!(
-            context.contains("- front \"hello\" / back \"vannakkam\""),
+            context.contains("- front \"hello\" / back \"vaṇakkam\""),
             "{context}"
         );
         assert!(!context.contains(&card_id.to_string()), "{context}");
@@ -2324,7 +2325,7 @@ mod tests {
         let card_call = ToolCall::AddCard(AddCardArgs {
             deck_name: "tamil-vocab".to_string(),
             front: "father".to_string(),
-            back: "appa".to_string(),
+            back: "appā".to_string(),
         });
         let fields = form_fields_for_call(&card_call);
         assert_eq!(fields[0].0, "Deck");
@@ -2338,7 +2339,7 @@ mod tests {
 
         assert!(tool_call_from_fields(
             &card_call,
-            &["tamil-vocab".into(), "  ".into(), "appa".into()]
+            &["tamil-vocab".into(), "  ".into(), "appā".into()]
         )
         .is_err());
         assert!(tool_call_from_fields(&deck_call, &["Fruits".into()]).is_err());
@@ -2360,7 +2361,7 @@ mod tests {
         let card_call = ToolCall::AddCard(AddCardArgs {
             deck_name: "b-deck".to_string(),
             front: "father".to_string(),
-            back: "appa".to_string(),
+            back: "appā".to_string(),
         });
         let decks = vec!["a-deck".to_string(), "b-deck".to_string()];
         let fields = modify_fields_for_call(&card_call, &decks);
@@ -2387,7 +2388,7 @@ mod tests {
             ..AddCardArgs {
                 deck_name: "b-deck".to_string(),
                 front: "father".to_string(),
-                back: "appa".to_string(),
+                back: "appā".to_string(),
             }
         });
         let fields = modify_fields_for_call(&ghost, &decks);

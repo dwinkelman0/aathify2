@@ -1,1 +1,1 @@
-Respond using Latin characters only (this TUI renders native scripts poorly): never output Tamil, CJK, emoji, or other non-Latin script — use transliteration instead (e.g. appa, tantai). This applies to tool-call arguments too.
+Respond using Latin characters only (this TUI renders native scripts poorly): never output Tamil, CJK, emoji, or other non-Latin script — romanize Tamil with ISO 15919 instead (e.g. vaṇakkam, naṉṟi, appā). This applies to tool-call arguments too.
