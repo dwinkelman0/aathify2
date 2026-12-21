@@ -3,17 +3,15 @@
 -- Why: per project policy (AGENTS.md), ALL database logic — reads included —
 -- lives inside the database. Rust DbSession methods become thin calls that
 -- bind parameters and map result rows; every WHERE/ORDER BY/LIMIT/aggregate
--- that used to live in Rust-side SQL text moves into a function defined
+-- moves into a function defined
 -- here, so future migrations extend the database API without Rust changes.
 --
 -- Semantics are copied verbatim from the Rust-side SQL each function
--- replaces (rust/db/src/lib.rs before this migration). In the table-returning
+-- replaces. In the table-returning
 -- functions the table is aliased (c/d) and every column reference qualified,
 -- so RETURNS TABLE output-column names can never shadow real table columns.
 
--- ---------------------------------------------------------------------------
 -- decks: write operations
--- ---------------------------------------------------------------------------
 -- NULL description (Rust None) coalesces to '' to satisfy decks.description NOT NULL (DEFAULT never fires on an explicit NULL).
 CREATE OR REPLACE FUNCTION create_deck(
   p_name        TEXT,
@@ -34,9 +32,7 @@ RETURNS VOID AS $$
   DELETE FROM decks WHERE id = p_id;
 $$ LANGUAGE SQL;
 
--- ---------------------------------------------------------------------------
 -- cards: write operations
--- ---------------------------------------------------------------------------
 -- New cards start in state 'new' (cards.state DEFAULT); the table's CHECK
 -- constraint is the single source of truth for valid states.
 CREATE OR REPLACE FUNCTION create_card(
@@ -69,11 +65,9 @@ RETURNS VOID AS $$
   DELETE FROM cards WHERE id = p_id;
 $$ LANGUAGE SQL;
 
--- ---------------------------------------------------------------------------
 -- reads
--- ---------------------------------------------------------------------------
--- Card snapshot row: same columns and types as the former Rust get_card
--- query. Returns zero rows when the card does not exist (callers' query_one/
+-- Card snapshot row: same columns and types as the get_card query.
+-- Returns zero rows when the card does not exist (callers' query_one/
 -- query_opt semantics are unchanged).
 CREATE OR REPLACE FUNCTION get_card(p_id UUID)
 RETURNS TABLE (
@@ -138,7 +132,7 @@ $$ LANGUAGE SQL;
 
 -- Due/total card counts plus the next future due time for one deck.
 -- Aggregates without GROUP BY always return exactly one row, even for an
--- empty deck (0, 0, NULL), matching the former Rust query_one semantics.
+-- empty deck (0, 0, NULL), matching query_one semantics.
 CREATE OR REPLACE FUNCTION deck_progress(p_deck_id UUID)
 RETURNS TABLE (
   due_count   BIGINT,

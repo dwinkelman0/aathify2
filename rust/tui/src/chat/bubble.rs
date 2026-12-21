@@ -79,7 +79,6 @@ pub trait Bubble {
     fn render(&self, area: Rect, buf: &mut Buffer);
 }
 
-/// Ready-to-render message
 #[derive(Debug, Clone)]
 pub struct ChatBubble {
     lines: Vec<Line<'static>>,
@@ -349,7 +348,6 @@ impl CardBubble {
         let rating_row: Option<Line<'static>> = state
             .rating()
             .map(|rating| build_rating_line(rating, state.next_interval_days));
-        // Fixed content width shared by every card for a given container.
         let divider = || divider_line(max_width, card_bubble::divider_style());
         let mut lines = vec![front_label];
         lines.extend(front_rows);

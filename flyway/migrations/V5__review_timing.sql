@@ -3,14 +3,13 @@
 -- Why: every number that shapes a review schedule — the status window,
 -- fresh/lapse Again steps, Hard minimum, Good/Easy first-review steps,
 -- and the algorithm constants (Hard/Easy interval multipliers, ease
--- deltas and floor) — used to be hard-coded (later: passed in one by
--- one). They belong together as a named review profile: the profile
+-- deltas and floor). They belong together as a named review profile: the profile
 -- table below is the single source of truth for ALL scheduling
 -- parameters (timing + multipliers/ease), the frontend passes only a
 -- profile name, and the scheduling structure — which branch applies,
 -- rating validation — stays in SQL per project policy (AGENTS.md).
 --
--- The seeded 'default' profile carries the values in use until now:
+-- The seeded 'default' profile carries these values:
 --   hard_multiplier 1.2, easy_multiplier 1.3, again_ease_delta 0.2,
 --   hard_ease_delta 0.0, ease_floor 1.3, easy_ease_delta 0.15,
 --   fresh_again_days 1.0/1440.0 (~1 minute), lapse_again_days 0.01,

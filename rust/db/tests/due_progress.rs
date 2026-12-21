@@ -1,4 +1,4 @@
-//! Live integration test for the slice 2a due/progress/list queries.
+//! Live integration test for the due/progress/list queries.
 //!
 //! Ignored by default (needs a live, migrated Postgres): run with
 //! `cargo test -p srs-db --test due_progress -- --ignored` and

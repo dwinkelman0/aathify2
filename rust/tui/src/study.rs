@@ -10,7 +10,6 @@ pub struct QuizEngine {
 }
 
 impl QuizEngine {
-    /// Create an empty quiz engine.
     pub fn new() -> Self {
         Self::default()
     }
@@ -38,7 +37,6 @@ impl QuizEngine {
         self.current = None;
     }
 
-    /// The currently shown card id, if any.
     pub fn current(&self) -> Option<&str> {
         self.current.as_deref()
     }

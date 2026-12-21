@@ -16,9 +16,7 @@
 --   Types: UUID PKs/FKs, TIMESTAMPTZ timestamps, TEXT content.
 --   Idempotent guards used where cheap (CREATE TABLE / INDEX IF NOT EXISTS).
 
--- ---------------------------------------------------------------------------
 -- updated_at trigger helper
--- ---------------------------------------------------------------------------
 -- Causal-timestamp aware: respects explicit updated_at values so offline
 -- replay can preserve original review timestamps instead of overwriting
 -- them with NOW(). Only stamps NOW() when the writer left updated_at
@@ -33,9 +31,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- ---------------------------------------------------------------------------
 -- decks
--- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS decks (
   id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
   name        TEXT        NOT NULL,
@@ -49,9 +45,7 @@ CREATE TRIGGER trg_decks_updated_at
   BEFORE UPDATE ON decks
   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- ---------------------------------------------------------------------------
 -- cards — one reviewable item belonging to a deck
--- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS cards (
   id              UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
   deck_id         UUID        NOT NULL REFERENCES decks (id) ON DELETE CASCADE,
@@ -79,10 +73,8 @@ CREATE INDEX IF NOT EXISTS idx_cards_due_at ON cards (due_at);
 CREATE INDEX IF NOT EXISTS idx_cards_state ON cards (state);
 CREATE INDEX IF NOT EXISTS idx_cards_deck_due ON cards (deck_id, due_at);
 
--- ---------------------------------------------------------------------------
 -- reviews (review_log) — append-only history of rating events
 -- rating: 1 = again, 2 = hard, 3 = good, 4 = easy
--- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS reviews (
   id              UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
   card_id         UUID        NOT NULL REFERENCES cards (id) ON DELETE CASCADE,
@@ -100,9 +92,7 @@ CREATE INDEX IF NOT EXISTS idx_reviews_card_id ON reviews (card_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_reviewed_at ON reviews (reviewed_at);
 CREATE INDEX IF NOT EXISTS idx_reviews_card_reviewed ON reviews (card_id, reviewed_at);
 
--- ---------------------------------------------------------------------------
 -- tags + card_tags — minimal extensibility example
--- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS tags (
   id         UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
   name       TEXT        NOT NULL UNIQUE,
@@ -117,10 +107,8 @@ CREATE TABLE IF NOT EXISTS card_tags (
 
 CREATE INDEX IF NOT EXISTS idx_card_tags_tag_id ON card_tags (tag_id);
 
--- ---------------------------------------------------------------------------
 -- offline sync support — source-of-truth flag, push readiness, FSRS fields,
 -- causal timestamps (see set_updated_at above), atomic review apply
--- ---------------------------------------------------------------------------
 
 -- Source-of-truth flag: single-row intent — the app inserts exactly one row
 -- per database (phone/local database: is_source_of_truth = FALSE;
@@ -147,13 +135,11 @@ CREATE TABLE IF NOT EXISTS replica_sync_state (
   updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- ---------------------------------------------------------------------------
 -- Push readiness: decks/cards/reviews already carry created_at; add
 -- origin_node_id (which local node created the row) plus created_at indexes.
 -- Push predicate example:
 --   WHERE created_at > (SELECT last_sync_at FROM db_identity LIMIT 1)
 -- TODO: push predicate refinement (tombstones for deletes, per-table cursors).
--- ---------------------------------------------------------------------------
 ALTER TABLE decks   ADD COLUMN IF NOT EXISTS origin_node_id UUID;
 ALTER TABLE cards   ADD COLUMN IF NOT EXISTS origin_node_id UUID;
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS origin_node_id UUID;
@@ -162,14 +148,11 @@ CREATE INDEX IF NOT EXISTS idx_decks_created_at   ON decks (created_at);
 CREATE INDEX IF NOT EXISTS idx_cards_created_at   ON cards (created_at);
 CREATE INDEX IF NOT EXISTS idx_reviews_created_at ON reviews (created_at);
 
--- ---------------------------------------------------------------------------
 -- Cards FSRS fields (nullable; computed client-side).
 -- TODO: elaborate FSRS scheduling (constraints, defaults, backfill).
--- ---------------------------------------------------------------------------
 ALTER TABLE cards ADD COLUMN IF NOT EXISTS stability   DOUBLE PRECISION;
 ALTER TABLE cards ADD COLUMN IF NOT EXISTS difficulty  DOUBLE PRECISION;
 
--- ---------------------------------------------------------------------------
 -- Reviews carry scheduling inputs; DB assumes no scheduling constants.
 -- requested_retention has NO 0.9 default baked in: the caller must pass it
 -- (e.g. 0.9); CHECK enforces a valid probability (0, 1).
@@ -177,7 +160,6 @@ ALTER TABLE cards ADD COLUMN IF NOT EXISTS difficulty  DOUBLE PRECISION;
 -- metadata is free-form client payload (schema version, client info, ...).
 -- Idempotency: reviews use client-generated UUID PKs; pushes retry with the
 -- same id via ON CONFLICT DO NOTHING (see apply_review_push).
--- ---------------------------------------------------------------------------
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS requested_retention DOUBLE PRECISION;
 -- Backfill guard for pre-existing rows, then enforce NOT NULL + range CHECK.
 UPDATE reviews SET requested_retention = 0.9 WHERE requested_retention IS NULL;
@@ -200,7 +182,6 @@ ALTER TABLE reviews ADD COLUMN IF NOT EXISTS difficulty_before  DOUBLE PRECISION
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS difficulty_after   DOUBLE PRECISION;
 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}';
 
--- ---------------------------------------------------------------------------
 -- Atomic apply function for pushed reviews.
 --
 -- Newness + timestamp rule: a pushed review is atomic in one transaction —
@@ -215,7 +196,6 @@ ALTER TABLE reviews ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}
 -- p_rating = 1 (again). Timestamps are causal: card updated_at /
 -- last_reviewed_at are set to p_reviewed_at, never NOW(), so offline replay
 -- preserves the original event time.
--- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION apply_review_push(
   p_review_id            UUID,
   p_card_id              UUID,
@@ -288,7 +268,6 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- ---------------------------------------------------------------------------
 -- Optional helper: record a successful sync.
 -- Local usage:  call after a successful push/pull to stamp this database's
 --   db_identity.last_sync_at (matches on node_id; single-row table so at most
@@ -296,7 +275,6 @@ $$ LANGUAGE plpgsql;
 -- Remote usage (source-of-truth only): upserts replica_sync_state for the
 --   pushing local node so the remote remembers each replica's cursor.
 -- Kept simple on purpose; callers pass explicit timestamps (causal time).
--- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION record_successful_sync(
   p_local_node_id UUID,
   p_sync_at       TIMESTAMPTZ

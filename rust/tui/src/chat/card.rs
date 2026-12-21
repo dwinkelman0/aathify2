@@ -148,8 +148,6 @@ impl CardReviewState {
 mod tests {
     use super::*;
 
-    /// format_review_interval buckets a planned interval: minutes under an
-    /// hour (floored at 1m), hours under 48h, whole days above.
     #[test]
     fn format_review_interval_buckets_minutes_hours_days() {
         // Again's 0.01-day step is 14.4 minutes.
@@ -165,9 +163,6 @@ mod tests {
         assert_eq!(format_review_interval(2.0), "2d");
     }
 
-    /// next_review_color marks the shared thresholds: red under an hour,
-    /// yellow through the 6h window (the V5__review_timing.sql bucket
-    /// width, boundary minute included), green beyond.
     #[test]
     fn next_review_color_marks_soon_today_later() {
         assert_eq!(next_review_color(59.0 / 1440.0), SOON_COLOR);

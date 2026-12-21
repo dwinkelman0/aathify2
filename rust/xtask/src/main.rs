@@ -183,10 +183,8 @@ fn stop_container(container: &str) {
         .status();
 }
 
-// ---------------------------------------------------------------------------
 // card-review: one-shot `cargo run -p srs-tui --example card_review` against a
 // throwaway Postgres, with guaranteed container cleanup on every exit path.
-// ---------------------------------------------------------------------------
 
 /// Container name and published port for the one-shot card-review Postgres.
 /// The port must match the example's default connection URL

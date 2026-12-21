@@ -900,9 +900,9 @@ fn cleanup_temp_database(runtime: &tokio::runtime::Runtime, admin_url: &str, tem
 fn run_ui(db: DbSession, handle: Handle, deck_id: Uuid, temp_db_url: String) -> Result<()> {
     let mut terminal = init_terminal(io::stdout())?;
     let mut app = App::build_app(db, handle, deck_id, temp_db_url);
-    let result = run(&mut terminal, &mut app);
+    let run_result = run(&mut terminal, &mut app);
     restore_terminal(&mut terminal);
-    result
+    run_result
 }
 
 fn main() -> Result<()> {

@@ -428,10 +428,10 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
 
-    let result = run(&mut terminal);
+    let run_result = run(&mut terminal);
 
     restore_terminal(&mut terminal);
-    result
+    run_result
 }
 
 fn init_terminal(stdout: Stdout) -> Result<Terminal<CrosstermBackend<Stdout>>> {

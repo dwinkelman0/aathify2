@@ -257,7 +257,6 @@ impl ChatHistory {
         let [content_area, gutter_area] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
-        // Generate a debug zone
         let [bubble_area, debug_area] = Layout::vertical([
             Constraint::Min(0),
             if self.debug_mode {
@@ -271,7 +270,6 @@ impl ChatHistory {
         // Only Bottom and Focused scroll states are possible after this call.
         let range = self.get_bubble_range(content_area);
 
-        // Cache the bubble heights for the visible window.
         let heights: Vec<u16> = range
             .clone()
             .map(|idx| {

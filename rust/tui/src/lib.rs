@@ -1,6 +1,4 @@
 //! Minimal TUI skeleton: app shell, study queue, chat engine, and views.
-//!
-//! No DB/LLM wiring yet; stubs only.
 
 pub mod app;
 pub mod chat;

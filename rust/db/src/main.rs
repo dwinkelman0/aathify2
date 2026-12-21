@@ -50,10 +50,7 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::MigrateStatus) {
-        println!(
-            "migrations run via Flyway; DATABASE_URL={}",
-            cli.database_url
-        );
+        println!("migrations run via Flyway");
         return Ok(());
     }
     let db = DbSession::connect(&cli.database_url).await?;

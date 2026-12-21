@@ -1,6 +1,6 @@
 -- Flyway V4 — review planning: the interval/ease step for a grade.
 --
--- Why: slice 2c. The card_review example previously graded with fixed
+-- Why: The card_review example graded with fixed
 -- Rust-side intervals (Again 0.01 / Hard 1 / Good 3 / Easy 7 days, ease
 -- untouched), so the review row never reflected the card's actual state
 -- and all scheduling arithmetic lived in Rust, against project policy
