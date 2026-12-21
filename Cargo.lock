@@ -2635,6 +2635,7 @@ dependencies = [
  "ratatui",
  "ratatui-textarea",
  "ratatui-widgets",
+ "serde",
  "serde_json",
  "srs-db",
  "tokio",

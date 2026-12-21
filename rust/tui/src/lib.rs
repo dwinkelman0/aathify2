@@ -5,4 +5,5 @@
 //! [`chat::chat_history::ChatHistory`] and [`chat::chat_input::ChatInput`]
 //! directly.
 
+pub mod agent;
 pub mod chat;
