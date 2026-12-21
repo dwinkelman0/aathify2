@@ -213,6 +213,40 @@ async fn plan_review_advances_from_the_card_state() {
     assert_eq!(good.interval_after, 3.0);
     assert_eq!(good.ease_after, 2.5);
 
+    // The same fresh card under the Anki-calibrated profile (read-only
+    // plans, so the card is still fresh): graduating Good is 1 day,
+    // Easy-from-learning is 4 days, Hard drops the ease by 0.15 and
+    // plans MAX(0 * 1.2, hard_min 1.0) — the 1-day growth floor
+    // (0 + 1.0) lands on the same value — and the first Again step is
+    // 1 minute.
+    let anki_good = db
+        .plan_review(card, 3, "anki")
+        .await
+        .expect("plan_review anki good");
+    assert_eq!(anki_good.interval_after, 1.0);
+    let anki_easy = db
+        .plan_review(card, 4, "anki")
+        .await
+        .expect("plan_review anki easy");
+    assert_eq!(anki_easy.interval_after, 4.0);
+    let anki_hard = db
+        .plan_review(card, 2, "anki")
+        .await
+        .expect("plan_review anki hard");
+    assert!(
+        (anki_hard.ease_after - 2.35).abs() < 1e-9,
+        "anki Hard ease should be ~2.5 - 0.15: {anki_hard:?}"
+    );
+    assert_eq!(anki_hard.interval_after, 1.0);
+    let anki_again = db
+        .plan_review(card, 1, "anki")
+        .await
+        .expect("plan_review anki again");
+    assert!(
+        (anki_again.interval_after - 1.0 / 1440.0).abs() < 1e-9,
+        "anki fresh Again should plan ~1 minute: {anki_again:?}"
+    );
+
     // Push the planned Good review so the card snapshot advances.
     let applied = db
         .push_review(ReviewInput {

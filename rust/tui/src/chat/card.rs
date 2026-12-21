@@ -52,6 +52,10 @@ pub const NEXT_REVIEW_SOON_WINDOW: Duration = Duration::from_secs(6 * 3600);
 /// The frontend's chosen review profile, passed to SQL by name
 /// (`plan_review`/`deck_review_status`); the `review_profiles` row
 /// (seeded in V5) holds every scheduling parameter behind that name.
+///
+/// The default is the Anki-calibrated `anki` profile (the example/demo
+/// default); the `default` profile row remains seeded in V5 for
+/// callers that pass it explicitly by name.
 #[derive(Debug, Clone)]
 pub struct ReviewTiming {
     pub profile: String,
@@ -60,7 +64,7 @@ pub struct ReviewTiming {
 impl Default for ReviewTiming {
     fn default() -> Self {
         Self {
-            profile: String::from("default"),
+            profile: String::from("anki"),
         }
     }
 }

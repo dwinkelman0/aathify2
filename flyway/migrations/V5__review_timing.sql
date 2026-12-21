@@ -12,9 +12,21 @@
 --
 -- The seeded 'default' profile carries the values in use until now:
 --   hard_multiplier 1.2, easy_multiplier 1.3, again_ease_delta 0.2,
---   ease_floor 1.3, easy_ease_delta 0.15, fresh_again_days 1.0/1440.0
---   (~1 minute), lapse_again_days 0.01, hard_min_days 1.0,
---   good_first_days 3.0, easy_first_days 7.0, status_window_hours 6.0.
+--   hard_ease_delta 0.0, ease_floor 1.3, easy_ease_delta 0.15,
+--   fresh_again_days 1.0/1440.0 (~1 minute), lapse_again_days 0.01,
+--   hard_min_days 1.0, good_first_days 3.0, easy_first_days 7.0,
+--   growth_floor_days 0.0, status_window_hours 6.0.
+--
+-- The seeded 'anki' profile is calibrated to Anki's deck-options
+-- defaults (https://docs.ankiweb.net/deck-options): starting ease 2.5
+-- (the schema default on cards), ease floor 1.3, ease deltas Again
+-- -0.20 / Hard -0.15 / Good 0 / Easy +0.15, Hard interval x1.2, Easy
+-- interval x1.3 over the Good interval, graduating Good 1 day and
+-- Easy 4 days, learning steps 1m/10m (first Again step 1m) and
+-- relearning (lapse) step 10m, and a growth floor: a new interval is
+-- at least the previous interval + 1 day (review cards). The
+-- learning-step sequence is not modeled beyond these first-step
+-- intervals, and fuzz is deferred (explicitly not modeled).
 --
 -- deck_review_status(p_deck_id, p_profile_name): per-deck bucket counts
 -- for the status bar — due now, due within the profile's status window,
@@ -37,12 +49,16 @@
 --                     ease GREATEST(ease - pr.again_ease_delta,
 --                                   pr.ease_floor) in both cases
 --   rating 2 (Hard):  GREATEST(interval * pr.hard_multiplier,
---                              pr.hard_min_days), ease unchanged
+--                              pr.hard_min_days), ease
+--                     GREATEST(ease - pr.hard_ease_delta, pr.ease_floor)
 --   rating 3 (Good):  first review (interval <= 0) -> pr.good_first_days,
 --                     else interval * ease, ease unchanged
 --   rating 4 (Easy):  first review (interval <= 0) -> pr.easy_first_days,
 --                     else interval * ease * pr.easy_multiplier,
 --                     ease + pr.easy_ease_delta
+--   Ratings 2/3/4 wrap the computed interval in
+--   GREATEST(computed, interval + pr.growth_floor_days); rating 1 is
+--   not wrapped.
 --
 -- Postgres treats a changed argument list as a new function (and a
 -- changed RETURNS TABLE column name cannot be replaced in place), so
@@ -61,6 +77,7 @@ CREATE TABLE IF NOT EXISTS review_profiles (
   hard_multiplier     DOUBLE PRECISION NOT NULL CHECK (hard_multiplier > 0),
   easy_multiplier     DOUBLE PRECISION NOT NULL CHECK (easy_multiplier > 0),
   again_ease_delta    DOUBLE PRECISION NOT NULL,
+  hard_ease_delta     DOUBLE PRECISION NOT NULL CHECK (hard_ease_delta >= 0),
   ease_floor          DOUBLE PRECISION NOT NULL CHECK (ease_floor > 0),
   easy_ease_delta     DOUBLE PRECISION NOT NULL,
   fresh_again_days    DOUBLE PRECISION NOT NULL CHECK (fresh_again_days >= 0),
@@ -68,12 +85,28 @@ CREATE TABLE IF NOT EXISTS review_profiles (
   hard_min_days       DOUBLE PRECISION NOT NULL CHECK (hard_min_days >= 0),
   good_first_days     DOUBLE PRECISION NOT NULL CHECK (good_first_days >= 0),
   easy_first_days     DOUBLE PRECISION NOT NULL CHECK (easy_first_days >= 0),
+  growth_floor_days   DOUBLE PRECISION NOT NULL CHECK (growth_floor_days >= 0),
   status_window_hours DOUBLE PRECISION NOT NULL CHECK (status_window_hours > 0)
 );
 
-INSERT INTO review_profiles VALUES (
-  'default', 1.2, 1.3, 0.2, 1.3, 0.15,
-  1.0 / 1440.0, 0.01, 1.0, 3.0, 7.0, 6.0
+INSERT INTO review_profiles (
+  name, hard_multiplier, easy_multiplier, again_ease_delta,
+  hard_ease_delta, ease_floor, easy_ease_delta, fresh_again_days,
+  lapse_again_days, hard_min_days, good_first_days, easy_first_days,
+  growth_floor_days, status_window_hours
+) VALUES (
+  'default', 1.2, 1.3, 0.2, 0.0, 1.3, 0.15,
+  1.0 / 1440.0, 0.01, 1.0, 3.0, 7.0, 0.0, 6.0
+) ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO review_profiles (
+  name, hard_multiplier, easy_multiplier, again_ease_delta,
+  hard_ease_delta, ease_floor, easy_ease_delta, fresh_again_days,
+  lapse_again_days, hard_min_days, good_first_days, easy_first_days,
+  growth_floor_days, status_window_hours
+) VALUES (
+  'anki', 1.2, 1.3, 0.2, 0.15, 1.3, 0.15,
+  1.0 / 1440.0, 10.0 / 1440.0, 1.0, 1.0, 4.0, 1.0, 6.0
 ) ON CONFLICT (name) DO NOTHING;
 
 CREATE FUNCTION deck_review_status(
@@ -130,18 +163,28 @@ BEGIN
                                  WHEN c.state = 'new' AND c.reps = 0 THEN pr.fresh_again_days
                                  ELSE pr.lapse_again_days
                                END
-        WHEN p_rating = 2 THEN GREATEST(c.interval_days * pr.hard_multiplier, pr.hard_min_days)
-        WHEN p_rating = 3 THEN CASE
-                                 WHEN c.interval_days <= 0 THEN pr.good_first_days
-                                 ELSE c.interval_days * c.ease_factor
-                               END
-        WHEN p_rating = 4 THEN CASE
-                                 WHEN c.interval_days <= 0 THEN pr.easy_first_days
-                                 ELSE c.interval_days * c.ease_factor * pr.easy_multiplier
-                               END
+        WHEN p_rating = 2 THEN GREATEST(
+                                 GREATEST(c.interval_days * pr.hard_multiplier, pr.hard_min_days),
+                                 c.interval_days + pr.growth_floor_days
+                               )
+        WHEN p_rating = 3 THEN GREATEST(
+                                 CASE
+                                   WHEN c.interval_days <= 0 THEN pr.good_first_days
+                                   ELSE c.interval_days * c.ease_factor
+                                 END,
+                                 c.interval_days + pr.growth_floor_days
+                               )
+        WHEN p_rating = 4 THEN GREATEST(
+                                 CASE
+                                   WHEN c.interval_days <= 0 THEN pr.easy_first_days
+                                   ELSE c.interval_days * c.ease_factor * pr.easy_multiplier
+                                 END,
+                                 c.interval_days + pr.growth_floor_days
+                               )
       END,
       CASE
         WHEN p_rating = 1 THEN GREATEST(c.ease_factor - pr.again_ease_delta, pr.ease_floor)
+        WHEN p_rating = 2 THEN GREATEST(c.ease_factor - pr.hard_ease_delta, pr.ease_floor)
         WHEN p_rating = 4 THEN c.ease_factor + pr.easy_ease_delta
         ELSE c.ease_factor
       END
