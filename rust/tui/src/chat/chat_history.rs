@@ -131,14 +131,17 @@ impl ChatHistory {
         }
     }
 
-    pub fn grade_current_card(&mut self, rating: Rating) -> bool {
+    /// Grade the most recent card review, recording the planned interval
+    /// to its next review (rendered on the card's rating line). Returns
+    /// false — grading nothing — when no card review is in the history.
+    pub fn grade_current_card(&mut self, rating: Rating, next_interval_days: f64) -> bool {
         if let Some(message) = self
             .messages
             .iter_mut()
             .rev()
             .find(|message| message.is_card_review())
         {
-            message.grade_card(rating);
+            message.grade_card(rating, next_interval_days);
             self.scroll_to_bottom();
             true
         } else {

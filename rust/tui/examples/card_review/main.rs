@@ -4,8 +4,14 @@
 //! Flyway migrations straight from `flyway/migrations/`, and seeds the demo
 //! deck; the next card, deck list, and review writes then all go through
 //! SQL. Review shows the card front with a key guide bar; Waiting shows the
-//! graded card with a `SPACE next` hint. CardHelp and Ask swap the guide
-//! bar for a text input. `/` in CardHelp/Ask pops a deck picker.
+//! graded card (or, for a completed deck, just the bars) with a `SPACE next`
+//! hint — the grade carries the planned next-review interval, shown on the
+//! card's rating line and color-coded by the shared thresholds in `card.rs`.
+//! Both modes also carry a deck status line (due/Reviewed counts from SQL
+//! as red/yellow/green chips, plus a "Next card due in …" chip when nothing
+//! is due) above the guide bar. CardHelp and Ask swap the guide bar for a
+//! text input. `/` in CardHelp/Ask pops a deck picker; a picked deck with
+//! nothing due lands in Waiting.
 //!
 //! The admin connection comes from `AATHIFY_ADMIN_DATABASE_URL`, else from
 //! `DATABASE_URL` with its database path swapped for `postgres`, else a
@@ -20,7 +26,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
     execute,
@@ -29,15 +35,18 @@ use crossterm::{
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Flex, Layout, Rect},
-    style::{Color, Style},
-    text::Text,
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     Frame, Terminal,
 };
 use serde_json::json;
-use srs_db::{DbSession, Deck, DueCard, ReviewInput};
+use srs_db::{DbSession, Deck, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::chat::{
-    card::{Card, CardReviewPhase, CardReviewState, Rating},
+    card::{
+        format_review_interval, next_review_color, Card, CardReviewPhase, CardReviewState, Rating,
+        ReviewTiming, LATER_COLOR, SOON_COLOR, TODAY_COLOR,
+    },
     chat_history::ChatHistory,
     chat_input::ChatInput,
     message::Message,
@@ -100,8 +109,9 @@ struct App {
     /// example is restarted. Scroll, input, help, and quit stay live.
     db_down: bool,
     deck_id: Uuid,
-    /// Card under review (the last one seen when none is due), kept for
-    /// question context and the grade write.
+    /// Card under review, or the one just graded while Waiting (question
+    /// context and the grade write); cleared when a push finds none due, so
+    /// a completed deck's Waiting state has no current card.
     current: Option<DueCard>,
     /// Instant the current card was shown; a grade reports the elapsed
     /// thinking time as the review duration.
@@ -113,6 +123,13 @@ struct App {
     decks: Vec<Deck>,
     deck_selected: usize,
     dialog_open: bool,
+    /// Deck review-status counts for the status line, refreshed after every
+    /// card push, grade, and deck change. `None` until the first successful
+    /// refresh; a database that goes down keeps the last counts on screen.
+    status: Option<DeckReviewStatus>,
+    /// Code-level review timing config (no settings UI), passed to SQL
+    /// on every `plan_review`/`deck_review_status` call.
+    timing: ReviewTiming,
 }
 
 /// Build the UI card for a due row; `Card.id` carries the row UUID so the
@@ -147,6 +164,61 @@ fn map_rating(rating: Rating) -> i16 {
 /// Error text for an info bubble, truncated to [`MAX_ERROR_CHARS`] chars.
 fn truncate_error(err: &anyhow::Error) -> String {
     format!("{err:#}").chars().take(MAX_ERROR_CHARS).collect()
+}
+
+/// The deck status bar as one contiguous segmented bar: one chip per
+/// bucket count — the shared next-review red/yellow/green by bucket
+/// (due-now is "soon", the 6h window is "later today", reviewed-recently
+/// closes with the day-plus green) — black bold on the light backgrounds,
+/// each chip carrying two spaces of padding inside its colored span and
+/// the segments directly adjacent, with no separator span between them.
+/// When nothing is due now but something is scheduled ahead, a fourth
+/// chip says when the deck resumes, worded and colored by the same
+/// card.rs thresholds. Colors apply by bucket identity regardless of
+/// count, zero included.
+fn status_line(status: &DeckReviewStatus, now: DateTime<Utc>) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = [
+        (
+            SOON_COLOR,
+            format!("  Due now: {}  ", status.immediate_count),
+        ),
+        (
+            TODAY_COLOR,
+            format!("  Due ≤6h: {}  ", status.due_within_window_count),
+        ),
+        (
+            LATER_COLOR,
+            format!("  Reviewed <6h ago: {}  ", status.recently_reviewed_count),
+        ),
+    ]
+    .into_iter()
+    .map(|(color, text)| {
+        Span::styled(
+            text,
+            Style::new()
+                .bg(color)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+    })
+    .collect();
+    // Completed deck with a scheduled next card: the resume time.
+    if status.immediate_count == 0 {
+        if let Some(next_due_at) = status.next_due_at {
+            let days_until = (next_due_at - now).num_seconds() as f64 / 86400.0;
+            spans.push(Span::styled(
+                format!(
+                    "  Next card due in {}  ",
+                    format_review_interval(days_until)
+                ),
+                Style::new()
+                    .bg(next_review_color(days_until))
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    Line::from(spans)
 }
 
 /// Pinned boxed future for one session call: `Handle::block_on` runs it
@@ -184,6 +256,8 @@ impl App {
             decks: Vec::new(),
             deck_selected: 0,
             dialog_open: false,
+            status: None,
+            timing: ReviewTiming::default(),
         };
         app.push_next_card();
         app
@@ -241,26 +315,29 @@ impl App {
             .push_info_message(String::from(DB_CONNECTION_LOST));
     }
 
-    /// Load the next due card from the database and push its review bubble.
-    /// An empty due queue posts an info bubble and leaves the mode alone. A
+    /// Load the next due card from the database and push its review bubble,
+    /// returning whether one was shown. An empty due queue clears the
+    /// current card and returns false with no bubble — the status line
+    /// carries the counts, and the caller settles the mode (a deck pick
+    /// lands in Waiting; Space in Waiting just stays there silently). A
     /// dropped connection gets one reconnect+retry; a failing reconnect
-    /// latches `db_down`, after which this is a no-op.
-    fn push_next_card(&mut self) {
+    /// latches `db_down`, after which this is a no-op returning false.
+    fn push_next_card(&mut self) -> bool {
         if self.db_down {
-            return;
+            return false;
         }
         let deck_id = self.deck_id;
         let card = match self
             .db_with_retry(|db| Box::pin(async move { db.next_due_card(deck_id).await }))
         {
             DbOutcome::Success(card) => card,
-            DbOutcome::Down => return,
+            DbOutcome::Down => return false,
             DbOutcome::Failed(err) => {
                 self.history.push_info_message(format!(
                     "Could not load the next card: {}",
                     truncate_error(&err)
                 ));
-                return;
+                return false;
             }
         };
         match card {
@@ -271,18 +348,44 @@ impl App {
                 self.history.push_card_review(CardReviewState {
                     card: card_from_due(&card),
                     phase: CardReviewPhase::Prompting,
+                    next_interval_days: None,
                 });
                 self.mode = Mode::Review;
+                self.refresh_status();
+                true
             }
             None => {
-                self.history
-                    .push_info_message(String::from("No cards due in this deck right now."));
+                self.current = None;
+                self.pending_review_id = Uuid::nil();
+                self.refresh_status();
+                false
             }
         }
     }
 
+    /// Refresh the deck status counts for the status line. A latched-down
+    /// database returns early and keeps the last counts on screen; a failed
+    /// refresh also keeps them silently — the status line is auxiliary and
+    /// must not post a bubble after every card or grade.
+    fn refresh_status(&mut self) {
+        if self.db_down {
+            return;
+        }
+        let deck_id = self.deck_id;
+        let profile = self.timing.profile.clone();
+        match self.db_with_retry(|db| {
+            let profile = profile.clone();
+            Box::pin(async move { db.deck_review_status(deck_id, &profile).await })
+        }) {
+            DbOutcome::Success(status) => self.status = Some(status),
+            DbOutcome::Down => {}
+            DbOutcome::Failed(_) => {}
+        }
+    }
+
     /// Grade the shown card: plan the interval/ease in SQL, write the review
-    /// row, then flip the bubble to its graded phase. A dropped connection
+    /// row, then flip the bubble to its graded phase carrying the planned
+    /// interval (shown on its rating line). A dropped connection
     /// gets one reconnect+retry per call — the plan is read-only, and the
     /// write replays the same pending review id so `apply_review_push` stays
     /// idempotent. A failing reconnect latches `db_down` (grading no-ops
@@ -298,9 +401,11 @@ impl App {
         };
         let code = map_rating(rating);
         let card_id = card.id;
-        let plan = match self
-            .db_with_retry(|db| Box::pin(async move { db.plan_review(card_id, code).await }))
-        {
+        let profile = self.timing.profile.clone();
+        let plan = match self.db_with_retry(|db| {
+            let profile = profile.clone();
+            Box::pin(async move { db.plan_review(card_id, code, &profile).await })
+        }) {
             DbOutcome::Success(plan) => plan,
             DbOutcome::Down => return,
             DbOutcome::Failed(err) => {
@@ -343,10 +448,11 @@ impl App {
                 return;
             }
         }
-        if !self.history.grade_current_card(rating) {
+        if !self.history.grade_current_card(rating, plan.interval_after) {
             return;
         }
         self.mode = Mode::Waiting;
+        self.refresh_status();
     }
 
     fn enter_help(&mut self) {
@@ -388,13 +494,18 @@ impl App {
         }
     }
 
+    /// Enter the picked deck: adopt its id, then show its next card — or,
+    /// for a completed deck, land in Waiting with no current card, where
+    /// Space retries and grades/help no-op.
     fn pick_deck(&mut self) {
         self.dialog_open = false;
         let Some(deck) = self.decks.get(self.deck_selected) else {
             return;
         };
         self.deck_id = deck.id;
-        self.push_next_card();
+        if !self.push_next_card() {
+            self.mode = Mode::Waiting;
+        }
     }
 
     fn submit_input(&mut self) {
@@ -495,8 +606,11 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char(' ') | KeyCode::Enter => self.push_next_card(),
-            KeyCode::Char('?') => self.enter_help(),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                self.push_next_card();
+            }
+            // A completed deck's Waiting has no card for help to be about.
+            KeyCode::Char('?') if self.current.is_some() => self.enter_help(),
             KeyCode::Esc => self.enter_ask(),
             _ => {}
         }
@@ -515,16 +629,44 @@ impl App {
     }
 
     fn render(&mut self, frame: &mut Frame) {
-        let [history_area, bottom_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(frame.area());
-        self.history.render(frame, history_area);
         match self.mode {
-            Mode::Review | Mode::Waiting => self.render_guide_bar(frame, bottom_area),
-            Mode::CardHelp | Mode::Ask => self.input.render(frame, bottom_area),
+            Mode::Review | Mode::Waiting => {
+                let [history_area, status_area, bottom_area] = Layout::vertical([
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                    Constraint::Length(3),
+                ])
+                .areas(frame.area());
+                self.history.render(frame, history_area);
+                self.render_status_line(frame, status_area);
+                self.render_guide_bar(frame, bottom_area);
+            }
+            Mode::CardHelp | Mode::Ask => {
+                let [history_area, bottom_area] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(3)])
+                        .areas(frame.area());
+                self.history.render(frame, history_area);
+                self.input.render(frame, bottom_area);
+            }
         }
         if self.dialog_open {
             self.render_deck_dialog(frame);
         }
+    }
+
+    /// One-line deck status above the guide bar: due-now / due-within-6h /
+    /// reviewed-within-6h counts from the last refresh (zeros before the
+    /// first one) as threshold-colored chips, plus the next future due
+    /// time when nothing is due now.
+    fn render_status_line(&self, frame: &mut Frame, area: Rect) {
+        let zeroed = DeckReviewStatus {
+            immediate_count: 0,
+            due_within_window_count: 0,
+            recently_reviewed_count: 0,
+            next_due_at: None,
+        };
+        let status = self.status.as_ref().unwrap_or(&zeroed);
+        frame.render_widget(Paragraph::new(status_line(status, Utc::now())), area);
     }
 
     fn render_guide_bar(&self, frame: &mut Frame, area: Rect) {
@@ -845,6 +987,134 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
+
+    /// Status snapshot for the chip tests: the given buckets and next
+    /// due time.
+    fn make_status(
+        immediate: i64,
+        within_6h: i64,
+        recent: i64,
+        next_due_at: Option<DateTime<Utc>>,
+    ) -> DeckReviewStatus {
+        DeckReviewStatus {
+            immediate_count: immediate,
+            due_within_window_count: within_6h,
+            recently_reviewed_count: recent,
+            next_due_at,
+        }
+    }
+
+    /// The status line shows one chip per bucket on that bucket's color —
+    /// the same red/yellow/green as the card's next-review thresholds —
+    /// with black bold text and two spaces of padding inside each chip:
+    /// three bg-colored segments directly adjacent, with no separator
+    /// span between them, as one contiguous bar.
+    #[test]
+    fn status_line_colors_each_bucket_chip() {
+        let now = Utc::now();
+        let line = status_line(&make_status(2, 5, 7, None), now);
+        let chips: Vec<&Span<'static>> = line.spans.iter().collect();
+        assert_eq!(chips.len(), 3, "three chips with no separator spans");
+        assert_eq!(chips[0].content.to_string(), "  Due now: 2  ");
+        assert_eq!(chips[0].style.bg, Some(SOON_COLOR));
+        assert_eq!(chips[1].content.to_string(), "  Due ≤6h: 5  ");
+        assert_eq!(chips[1].style.bg, Some(TODAY_COLOR));
+        assert_eq!(chips[2].content.to_string(), "  Reviewed <6h ago: 7  ");
+        assert_eq!(chips[2].style.bg, Some(LATER_COLOR));
+        for chip in &chips {
+            assert_eq!(chip.style.fg, Some(Color::Black));
+            assert!(chip.style.add_modifier.contains(Modifier::BOLD));
+            // Two spaces of padding live inside the chip's own colored span.
+            let text = chip.content.to_string();
+            assert!(
+                text.starts_with("  ")
+                    && !text.starts_with("   ")
+                    && text.ends_with("  ")
+                    && !text.ends_with("   "),
+                "chip text must carry two leading and trailing spaces: {text:?}"
+            );
+        }
+        // No separator span between chips: the joined text is exactly the
+        // padded segment texts back to back (four spaces where a chip's
+        // trailing pair meets the next chip's leading pair).
+        assert_eq!(
+            line.spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>(),
+            "  Due now: 2    Due ≤6h: 5    Reviewed <6h ago: 7  "
+        );
+        // Colors follow the bucket identity, not the count: zeroed chips
+        // keep their colors.
+        let zeroed = status_line(&make_status(0, 0, 0, None), now);
+        assert_eq!(zeroed.spans[0].style.bg, Some(SOON_COLOR));
+    }
+
+    /// A completed deck (nothing due now) with a scheduled next card shows
+    /// a fourth chip: "Next card due in {interval}", worded and colored by
+    /// the shared card.rs thresholds — whole days read green, the 6h
+    /// window yellow, minutes under an hour red. While cards are due now,
+    /// or with nothing scheduled ahead, the bar stays at three chips.
+    #[test]
+    fn status_line_appends_next_due_chip_only_when_nothing_is_due() {
+        let now = Utc::now();
+
+        // Three days out: green, worded in whole days.
+        let line = status_line(&make_status(0, 0, 12, Some(now + Duration::days(3))), now);
+        assert_eq!(line.spans.len(), 4);
+        assert_eq!(line.spans[3].content.to_string(), "  Next card due in 3d  ");
+        assert_eq!(line.spans[3].style.bg, Some(Color::LightGreen));
+        assert_eq!(line.spans[3].style.fg, Some(Color::Black));
+        assert!(line.spans[3].style.add_modifier.contains(Modifier::BOLD));
+        for span in &line.spans {
+            let text = span.content.to_string();
+            assert!(
+                text.starts_with("  ")
+                    && !text.starts_with("   ")
+                    && text.ends_with("  ")
+                    && !text.ends_with("   "),
+                "every chip, next-due included, carries two-space padding \
+                 inside its span: {text:?}"
+            );
+        }
+        // Four chips back to back, no separator spans between them.
+        assert_eq!(
+            line.spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>(),
+            "  Due now: 0    Due ≤6h: 0    Reviewed <6h ago: 12    \
+             Next card due in 3d  "
+        );
+
+        // Three hours out: yellow, worded in hours.
+        let line = status_line(&make_status(0, 0, 0, Some(now + Duration::hours(3))), now);
+        assert_eq!(line.spans.len(), 4);
+        assert_eq!(line.spans[3].content.to_string(), "  Next card due in 3h  ");
+        assert_eq!(line.spans[3].style.bg, Some(Color::LightYellow));
+
+        // Half an hour out: red, worded in minutes.
+        let line = status_line(
+            &make_status(0, 0, 0, Some(now + Duration::minutes(30))),
+            now,
+        );
+        assert_eq!(line.spans.len(), 4);
+        assert_eq!(
+            line.spans[3].content.to_string(),
+            "  Next card due in 30m  "
+        );
+        assert_eq!(line.spans[3].style.bg, Some(Color::LightRed));
+
+        // Cards due now: the fourth chip stays hidden even with a
+        // scheduled next card.
+        let line = status_line(&make_status(1, 0, 0, Some(now + Duration::days(3))), now);
+        assert_eq!(line.spans.len(), 3);
+
+        // Completed deck with nothing scheduled ahead: three chips.
+        let line = status_line(&make_status(0, 0, 0, None), now);
+        assert_eq!(line.spans.len(), 3);
+    }
 
     /// Fake URLs only: the admin env value wins; otherwise `DATABASE_URL`
     /// gets only its path swapped for `postgres`; otherwise the localhost

@@ -64,26 +64,32 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         Message::new_card_review(CardReviewState {
             card: sample_card(),
             phase: CardReviewPhase::Prompting,
+            next_interval_days: None,
         }),
         Message::new_card_review(CardReviewState {
             card: sample_card(),
             phase: CardReviewPhase::Revealed,
+            next_interval_days: None,
         }),
         Message::new_card_review(CardReviewState {
             card: sample_card(),
             phase: CardReviewPhase::Graded(Rating::Again),
+            next_interval_days: None,
         }),
         Message::new_card_review(CardReviewState {
             card: sample_card(),
             phase: CardReviewPhase::Graded(Rating::Hard),
+            next_interval_days: None,
         }),
         Message::new_card_review(CardReviewState {
             card: sample_card(),
             phase: CardReviewPhase::Graded(Rating::Good),
+            next_interval_days: None,
         }),
         Message::new_card_review(CardReviewState {
             card: sample_card(),
             phase: CardReviewPhase::Graded(Rating::Easy),
+            next_interval_days: None,
         }),
     ]);
     loop {

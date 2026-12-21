@@ -139,20 +139,31 @@ impl Message {
         matches!(self.content, MessageContent::CardReview(_))
     }
 
-    fn set_card_phase(&mut self, phase: crate::chat::card::CardReviewPhase) {
+    fn set_card_phase(
+        &mut self,
+        phase: crate::chat::card::CardReviewPhase,
+        next_interval_days: Option<f64>,
+    ) {
         if let MessageContent::CardReview(state) = &mut self.content {
             state.phase = phase;
+            state.next_interval_days = next_interval_days;
             self.bubble_cache.borrow_mut().clear();
         }
     }
 
     pub fn reveal_card(&mut self) {
-        self.set_card_phase(crate::chat::card::CardReviewPhase::Revealed);
+        self.set_card_phase(crate::chat::card::CardReviewPhase::Revealed, None);
     }
 
-    pub fn grade_card(&mut self, rating: Rating) -> bool {
+    /// Grade the card under review, recording the planned interval to its
+    /// next review (shown on the rating line). Returns false when this
+    /// message is not a card review.
+    pub fn grade_card(&mut self, rating: Rating, next_interval_days: f64) -> bool {
         if self.is_card_review() {
-            self.set_card_phase(crate::chat::card::CardReviewPhase::Graded(rating));
+            self.set_card_phase(
+                crate::chat::card::CardReviewPhase::Graded(rating),
+                Some(next_interval_days),
+            );
             true
         } else {
             false

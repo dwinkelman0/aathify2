@@ -76,6 +76,19 @@ pub struct DeckProgress {
     pub next_due_at: Option<DateTime<Utc>>,
 }
 
+/// Review-status bucket counts for one deck (SQL `deck_review_status`):
+/// cards due now, due within the caller-supplied window, and reviewed
+/// within that window that are not due again for at least the window,
+/// plus the next future due time — `None` when nothing is scheduled
+/// ahead. The window width comes from the named review profile.
+#[derive(Debug, PartialEq, Clone)]
+pub struct DeckReviewStatus {
+    pub immediate_count: i64,
+    pub due_within_window_count: i64,
+    pub recently_reviewed_count: i64,
+    pub next_due_at: Option<DateTime<Utc>>,
+}
+
 /// Thin wrapper around a `tokio-postgres` client.
 pub struct DbSession {
     client: Client,
@@ -183,11 +196,21 @@ impl DbSession {
     }
 
     /// Fetch the interval/ease the SQL planner schedules for grading
-    /// `card_id` with `rating` (1..=4). Errors when the card does not exist.
-    pub async fn plan_review(&self, card_id: Uuid, rating: i16) -> Result<ReviewPlan> {
+    /// `card_id` with `rating` (1..=4) under the named review profile
+    /// (all scheduling parameters live in SQL's `review_profiles`).
+    /// Errors when the card or the profile does not exist.
+    pub async fn plan_review(
+        &self,
+        card_id: Uuid,
+        rating: i16,
+        profile: &str,
+    ) -> Result<ReviewPlan> {
         let row = self
             .client
-            .query_one("SELECT * FROM plan_review($1, $2)", &[&card_id, &rating])
+            .query_one(
+                "SELECT * FROM plan_review($1, $2, $3)",
+                &[&card_id, &rating, &profile],
+            )
             .await?;
         Ok(ReviewPlan {
             interval_after: row.get(0),
@@ -263,10 +286,7 @@ impl DbSession {
 
     /// List all decks ordered by name.
     pub async fn list_decks(&self) -> Result<Vec<Deck>> {
-        let rows = self
-            .client
-            .query("SELECT * FROM list_decks()", &[])
-            .await?;
+        let rows = self.client.query("SELECT * FROM list_decks()", &[]).await?;
         Ok(rows
             .iter()
             .map(|row| Deck {
@@ -287,6 +307,29 @@ impl DbSession {
             due_count: row.get(0),
             total_count: row.get(1),
             next_due_at: row.get(2),
+        })
+    }
+
+    /// Review-status bucket counts and next future due time for one
+    /// deck, under the named review profile (its `status_window_hours`
+    /// sets the due-within / reviewed-within buckets in SQL).
+    pub async fn deck_review_status(
+        &self,
+        deck_id: Uuid,
+        profile: &str,
+    ) -> Result<DeckReviewStatus> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT * FROM deck_review_status($1, $2)",
+                &[&deck_id, &profile],
+            )
+            .await?;
+        Ok(DeckReviewStatus {
+            immediate_count: row.get(0),
+            due_within_window_count: row.get(1),
+            recently_reviewed_count: row.get(2),
+            next_due_at: row.get(3),
         })
     }
 }

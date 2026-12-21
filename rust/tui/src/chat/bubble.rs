@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, Clear, Padding, Paragraph, Widget},
 };
 
-use crate::chat::card::{CardReviewState, Rating};
+use crate::chat::card::{format_review_interval, next_review_color, CardReviewState, Rating};
 use crate::chat::wrap_lines::{
     divider_line, line_width, max_line_width, pad_line_to_width, truncate_line, wrap_text,
 };
@@ -313,14 +313,25 @@ fn apply_front_style(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn build_rating_line(rating: Rating) -> Line<'static> {
-    Line::from(vec![
+/// The graded card's verdict row: the rating word in its own color, plus
+/// — when a plan's interval is known — the wait until the next review in
+/// the shared threshold color. `None` keeps the plain rating word so
+/// static examples keep working.
+fn build_rating_line(rating: Rating, next_interval_days: Option<f64>) -> Line<'static> {
+    let mut spans = vec![
         Span::styled("Rating: ".to_string(), card_bubble::label_style()),
         Span::styled(
             rating.label().to_string(),
             Style::new().fg(rating.color()).bold(),
         ),
-    ])
+    ];
+    if let Some(days) = next_interval_days {
+        spans.push(Span::styled(
+            format!(" · Next review in {}", format_review_interval(days)),
+            Style::new().fg(next_review_color(days)),
+        ));
+    }
+    Line::from(spans)
 }
 
 impl CardBubble {
@@ -335,7 +346,9 @@ impl CardBubble {
         } else {
             Vec::new()
         };
-        let rating_row: Option<Line<'static>> = state.rating().map(build_rating_line);
+        let rating_row: Option<Line<'static>> = state
+            .rating()
+            .map(|rating| build_rating_line(rating, state.next_interval_days));
         // Fixed content width shared by every card for a given container.
         let divider = || divider_line(max_width, card_bubble::divider_style());
         let mut lines = vec![front_label];
@@ -502,6 +515,7 @@ mod tests {
                 back: Text::from("back text"),
             },
             phase: crate::chat::card::CardReviewPhase::Prompting,
+            next_interval_days: None,
         };
         let prompting = CardBubble::new(&state, 100);
         let prompting_text = prompting
@@ -531,6 +545,7 @@ mod tests {
                 back: Text::from("thank you"),
             },
             phase: crate::chat::card::CardReviewPhase::Prompting,
+            next_interval_days: None,
         };
         let long = CardReviewState {
             card: Card {
@@ -541,11 +556,45 @@ mod tests {
                 back: Text::from("an equally long back that also wraps across rows"),
             },
             phase: crate::chat::card::CardReviewPhase::Graded(Rating::Good),
+            next_interval_days: None,
         };
         let short_bubble = CardBubble::new(&short, 100);
         let long_bubble = CardBubble::new(&long, 100);
         assert_eq!(short_bubble.get_width(), long_bubble.get_width());
         assert_eq!(short_bubble.content_width, long_bubble.content_width);
+    }
+
+    #[test]
+    fn graded_rating_line_appends_color_coded_next_review() {
+        fn next_review_span(line: &Line<'static>) -> (String, Option<Color>) {
+            line.spans
+                .iter()
+                .find(|span| span.content.to_string().contains("Next review in"))
+                .map(|span| (span.content.to_string(), span.style.fg))
+                .expect("next-review span")
+        }
+
+        // One bucket per threshold: day+ plans read green, sub-hour plans
+        // red, and the 6h window (boundary included) yellow.
+        for (interval, shown, color) in [
+            (3.0, " · Next review in 3d", Color::LightGreen),
+            (0.01, " · Next review in 14m", Color::LightRed),
+            (0.25, " · Next review in 6h", Color::LightYellow),
+        ] {
+            let line = build_rating_line(Rating::Good, Some(interval));
+            assert_eq!(next_review_span(&line), (shown.to_string(), Some(color)));
+        }
+    }
+
+    #[test]
+    fn graded_without_interval_keeps_rating_line_plain() {
+        let line = build_rating_line(Rating::Good, None);
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect::<String>();
+        assert_eq!(text, "Rating: Good");
     }
 
     #[test]

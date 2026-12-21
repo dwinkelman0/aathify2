@@ -1,0 +1,151 @@
+-- Flyway V5 — review profiles: all scheduling parameters in one table.
+--
+-- Why: every number that shapes a review schedule — the status window,
+-- fresh/lapse Again steps, Hard minimum, Good/Easy first-review steps,
+-- and the algorithm constants (Hard/Easy interval multipliers, ease
+-- deltas and floor) — used to be hard-coded (later: passed in one by
+-- one). They belong together as a named review profile: the profile
+-- table below is the single source of truth for ALL scheduling
+-- parameters (timing + multipliers/ease), the frontend passes only a
+-- profile name, and the scheduling structure — which branch applies,
+-- rating validation — stays in SQL per project policy (AGENTS.md).
+--
+-- The seeded 'default' profile carries the values in use until now:
+--   hard_multiplier 1.2, easy_multiplier 1.3, again_ease_delta 0.2,
+--   ease_floor 1.3, easy_ease_delta 0.15, fresh_again_days 1.0/1440.0
+--   (~1 minute), lapse_again_days 0.01, hard_min_days 1.0,
+--   good_first_days 3.0, easy_first_days 7.0, status_window_hours 6.0.
+--
+-- deck_review_status(p_deck_id, p_profile_name): per-deck bucket counts
+-- for the status bar — due now, due within the profile's status window,
+-- reviewed within the window without being due again within it — plus
+-- next_due_at, MIN(due_at) over future dues (NULL when nothing is
+-- scheduled ahead). All column references are alias-qualified so
+-- RETURNS TABLE output names can never shadow real table columns, and
+-- the window is `pr.status_window_hours * interval '1 hour'` in every
+-- FILTER. `review_profiles LEFT JOIN cards ... GROUP BY pr.name`
+-- (not a plain JOIN + aggregate, which would return one zero row
+-- either way) means an unknown profile returns zero rows (the Rust
+-- query_one errors, fail-fast), while a valid profile over an empty
+-- deck still returns the single aggregate row (0, 0, 0, NULL).
+--
+-- plan_review(p_card_id, p_rating, p_profile_name): the profile row is
+-- loaded INTO STRICT (an unknown profile raises), then —
+--   rating 1 (Again): fresh card (state='new' AND reps=0) ->
+--                       pr.fresh_again_days, otherwise (lapse) ->
+--                       pr.lapse_again_days;
+--                     ease GREATEST(ease - pr.again_ease_delta,
+--                                   pr.ease_floor) in both cases
+--   rating 2 (Hard):  GREATEST(interval * pr.hard_multiplier,
+--                              pr.hard_min_days), ease unchanged
+--   rating 3 (Good):  first review (interval <= 0) -> pr.good_first_days,
+--                     else interval * ease, ease unchanged
+--   rating 4 (Easy):  first review (interval <= 0) -> pr.easy_first_days,
+--                     else interval * ease * pr.easy_multiplier,
+--                     ease + pr.easy_ease_delta
+--
+-- Postgres treats a changed argument list as a new function (and a
+-- changed RETURNS TABLE column name cannot be replaced in place), so
+-- every superseded signature is dropped first; re-applying this file
+-- on any evolved scratch database works.
+
+DROP FUNCTION IF EXISTS plan_review(UUID, SMALLINT);
+DROP FUNCTION IF EXISTS plan_review(UUID, SMALLINT, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION);
+DROP FUNCTION IF EXISTS plan_review(UUID, SMALLINT, TEXT);
+DROP FUNCTION IF EXISTS deck_review_status(UUID);
+DROP FUNCTION IF EXISTS deck_review_status(UUID, DOUBLE PRECISION);
+DROP FUNCTION IF EXISTS deck_review_status(UUID, TEXT);
+
+CREATE TABLE IF NOT EXISTS review_profiles (
+  name                TEXT PRIMARY KEY,
+  hard_multiplier     DOUBLE PRECISION NOT NULL CHECK (hard_multiplier > 0),
+  easy_multiplier     DOUBLE PRECISION NOT NULL CHECK (easy_multiplier > 0),
+  again_ease_delta    DOUBLE PRECISION NOT NULL,
+  ease_floor          DOUBLE PRECISION NOT NULL CHECK (ease_floor > 0),
+  easy_ease_delta     DOUBLE PRECISION NOT NULL,
+  fresh_again_days    DOUBLE PRECISION NOT NULL CHECK (fresh_again_days >= 0),
+  lapse_again_days    DOUBLE PRECISION NOT NULL CHECK (lapse_again_days >= 0),
+  hard_min_days       DOUBLE PRECISION NOT NULL CHECK (hard_min_days >= 0),
+  good_first_days     DOUBLE PRECISION NOT NULL CHECK (good_first_days >= 0),
+  easy_first_days     DOUBLE PRECISION NOT NULL CHECK (easy_first_days >= 0),
+  status_window_hours DOUBLE PRECISION NOT NULL CHECK (status_window_hours > 0)
+);
+
+INSERT INTO review_profiles VALUES (
+  'default', 1.2, 1.3, 0.2, 1.3, 0.15,
+  1.0 / 1440.0, 0.01, 1.0, 3.0, 7.0, 6.0
+) ON CONFLICT (name) DO NOTHING;
+
+CREATE FUNCTION deck_review_status(
+  p_deck_id      UUID,
+  p_profile_name TEXT
+) RETURNS TABLE (
+  immediate_count         BIGINT,
+  due_within_window_count BIGINT,
+  recently_reviewed_count BIGINT,
+  next_due_at             TIMESTAMPTZ
+) AS $$
+  SELECT COUNT(*) FILTER (WHERE c.due_at <= NOW()),
+         COUNT(*) FILTER (
+           WHERE c.due_at > NOW()
+             AND c.due_at <= NOW() + pr.status_window_hours * interval '1 hour'
+         ),
+         COUNT(*) FILTER (
+           WHERE c.last_reviewed_at > NOW() - pr.status_window_hours * interval '1 hour'
+             AND c.due_at > NOW() + pr.status_window_hours * interval '1 hour'
+         ),
+         MIN(c.due_at) FILTER (WHERE c.due_at > NOW())
+    FROM review_profiles pr
+    LEFT JOIN cards c ON c.deck_id = p_deck_id
+   WHERE pr.name = p_profile_name
+   GROUP BY pr.name;
+$$ LANGUAGE SQL;
+
+CREATE FUNCTION plan_review(
+  p_card_id      UUID,
+  p_rating       SMALLINT,
+  p_profile_name TEXT
+) RETURNS TABLE (
+  interval_after DOUBLE PRECISION,
+  ease_after     DOUBLE PRECISION
+) AS $$
+DECLARE
+  pr review_profiles%ROWTYPE;
+BEGIN
+  -- Mirror the reviews.rating CHECK (BETWEEN 1 AND 4): fail fast rather
+  -- than plan NULL columns the write would reject anyway.
+  IF p_rating NOT BETWEEN 1 AND 4 THEN
+    RAISE EXCEPTION 'plan_review: rating % out of range 1..=4', p_rating;
+  END IF;
+
+  -- Fail fast on an unknown profile: STRICT raises when no row matches.
+  SELECT * INTO STRICT pr
+    FROM review_profiles
+   WHERE name = p_profile_name;
+
+  RETURN QUERY
+    SELECT
+      CASE
+        WHEN p_rating = 1 THEN CASE
+                                 WHEN c.state = 'new' AND c.reps = 0 THEN pr.fresh_again_days
+                                 ELSE pr.lapse_again_days
+                               END
+        WHEN p_rating = 2 THEN GREATEST(c.interval_days * pr.hard_multiplier, pr.hard_min_days)
+        WHEN p_rating = 3 THEN CASE
+                                 WHEN c.interval_days <= 0 THEN pr.good_first_days
+                                 ELSE c.interval_days * c.ease_factor
+                               END
+        WHEN p_rating = 4 THEN CASE
+                                 WHEN c.interval_days <= 0 THEN pr.easy_first_days
+                                 ELSE c.interval_days * c.ease_factor * pr.easy_multiplier
+                               END
+      END,
+      CASE
+        WHEN p_rating = 1 THEN GREATEST(c.ease_factor - pr.again_ease_delta, pr.ease_floor)
+        WHEN p_rating = 4 THEN c.ease_factor + pr.easy_ease_delta
+        ELSE c.ease_factor
+      END
+    FROM cards c
+    WHERE c.id = p_card_id;
+END;
+$$ LANGUAGE plpgsql;

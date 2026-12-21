@@ -47,7 +47,8 @@ fn good_review(card_id: Uuid, reviewed_at: chrono::DateTime<Utc>) -> ReviewInput
 
 /// create deck/card -> next_due returns it -> progress due=1 ->
 /// push_review (rating 3, interval_after 3) -> card no longer due and
-/// next_due_at ~= reviewed_at + 3 days.
+/// next_due_at ~= reviewed_at + 3 days, from both deck_progress and
+/// deck_review_status.
 #[tokio::test]
 #[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
 async fn review_moves_due_and_updates_progress() {
@@ -80,6 +81,21 @@ async fn review_moves_due_and_updates_progress() {
     assert_eq!(progress.due_count, 1);
     assert_eq!(progress.total_count, 1);
     assert_eq!(progress.next_due_at, None);
+
+    // Status buckets before the review: the fresh card is due now, and
+    // nothing has been reviewed yet.
+    let status = db
+        .deck_review_status(deck, "default")
+        .await
+        .expect("deck_review_status");
+    assert!(
+        status.immediate_count >= 1,
+        "fresh card due now: {status:?}"
+    );
+    assert_eq!(
+        status.recently_reviewed_count, 0,
+        "nothing reviewed yet: {status:?}"
+    );
 
     // list_decks includes the new deck.
     let decks = db.list_decks().await.expect("list_decks");
@@ -120,12 +136,43 @@ async fn review_moves_due_and_updates_progress() {
         "next_due_at should be ~reviewed_at + 3d: {next_due_at:?} vs {expected:?}"
     );
 
+    // The graded card left the due-now bucket, its 3-day interval is beyond
+    // the 6-hour window, and it was just reviewed.
+    let status = db
+        .deck_review_status(deck, "default")
+        .await
+        .expect("deck_review_status after push");
+    assert_eq!(
+        status.immediate_count, 0,
+        "graded card left the due-now bucket: {status:?}"
+    );
+    assert_eq!(
+        status.due_within_window_count, 0,
+        "3-day interval is beyond the 6h window: {status:?}"
+    );
+    assert!(
+        status.recently_reviewed_count >= 1,
+        "graded card was just reviewed: {status:?}"
+    );
+    // The status read carries the same next due time the progress read
+    // reported: ~reviewed_at + 3d.
+    let status_next_due_at = status
+        .next_due_at
+        .expect("graded card is the deck's next future due");
+    let status_drift = (status_next_due_at - expected).num_milliseconds().abs();
+    assert!(
+        status_drift < 1000,
+        "status next_due_at should be ~reviewed_at + 3d: {status_next_due_at:?} vs {expected:?}"
+    );
+
     db.delete_deck(deck).await.expect("cleanup delete_deck");
 }
 
 /// plan_review: a fresh card (interval 0, schema-default ease 2.5) plans
-/// Good at 3.0 days; after that review is pushed, the updated card plans
-/// Easy at ~3 * 2.5 * 1.3 = 9.75 days with ease 2.65.
+/// Again at ~1 minute (1/1440 days, V5__review_timing.sql) and Good at
+/// 3.0 days; after that
+/// review is pushed, the updated card plans Easy at ~3 * 2.5 * 1.3 = 9.75
+/// days with ease 2.65.
 #[tokio::test]
 #[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
 async fn plan_review_advances_from_the_card_state() {
@@ -140,9 +187,29 @@ async fn plan_review_advances_from_the_card_state() {
         .await
         .expect("create_card");
 
+    // Fresh card Again (V5__review_timing.sql): state='new', reps=0 ->
+    // ~1 minute (1/1440
+    // days), not the 0.01-day lapse step. plan_review is read-only, so
+    // this does not consume the card.
+    let again = db
+        .plan_review(card, 1, "default")
+        .await
+        .expect("plan_review again");
+    assert!(
+        again.interval_after > 0.0 && again.interval_after < 0.001,
+        "fresh Again should plan under a thousandth of a day: {again:?}"
+    );
+    assert!(
+        (again.interval_after - 1.0 / 1440.0).abs() < 1e-9,
+        "fresh Again should plan ~1 minute: {again:?}"
+    );
+
     // Fresh card: interval_days 0, ease_factor default 2.5 -> Good plans a
     // first 3-day step and leaves the ease alone.
-    let good = db.plan_review(card, 3).await.expect("plan_review good");
+    let good = db
+        .plan_review(card, 3, "default")
+        .await
+        .expect("plan_review good");
     assert_eq!(good.interval_after, 3.0);
     assert_eq!(good.ease_after, 2.5);
 
@@ -172,7 +239,10 @@ async fn plan_review_advances_from_the_card_state() {
 
     // From the updated card (interval 3, ease 2.5), Easy plans
     // 3 * 2.5 * 1.3 days and eases up by 0.15.
-    let easy = db.plan_review(card, 4).await.expect("plan_review easy");
+    let easy = db
+        .plan_review(card, 4, "default")
+        .await
+        .expect("plan_review easy");
     assert!(
         (easy.interval_after - 9.75).abs() < 1e-9,
         "Easy interval should be ~3 * 2.5 * 1.3: {easy:?}"
