@@ -2628,13 +2628,17 @@ dependencies = [
  "anyhow",
  "async-openai",
  "async-trait",
+ "chrono",
  "crossterm",
  "futures",
  "itertools 0.16.0",
  "ratatui",
  "ratatui-textarea",
  "ratatui-widgets",
+ "serde_json",
+ "srs-db",
  "tokio",
+ "uuid 0.8.2",
 ]
 
 [[package]]

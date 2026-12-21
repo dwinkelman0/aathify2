@@ -17,8 +17,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     MigrateStatus,
-    CreateDeck { name: String, description: Option<String> },
-    CreateCard { deck_id: Uuid, front: String, back: String },
+    CreateDeck {
+        name: String,
+        description: Option<String>,
+    },
+    CreateCard {
+        deck_id: Uuid,
+        front: String,
+        back: String,
+    },
     Review {
         card_id: Uuid,
         rating: i16,
@@ -31,15 +38,22 @@ enum Command {
         #[arg(long)]
         difficulty_after: Option<f64>,
     },
-    DeleteDeck { deck_id: Uuid },
-    DeleteCard { card_id: Uuid },
+    DeleteDeck {
+        deck_id: Uuid,
+    },
+    DeleteCard {
+        card_id: Uuid,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::MigrateStatus) {
-        println!("migrations run via Flyway; DATABASE_URL={}", cli.database_url);
+        println!(
+            "migrations run via Flyway; DATABASE_URL={}",
+            cli.database_url
+        );
         return Ok(());
     }
     let db = DbSession::connect(&cli.database_url).await?;
@@ -49,7 +63,11 @@ async fn main() -> Result<()> {
             let id = db.create_deck(&name, description.as_deref()).await?;
             println!("{id}");
         }
-        Command::CreateCard { deck_id, front, back } => {
+        Command::CreateCard {
+            deck_id,
+            front,
+            back,
+        } => {
             let id = db.create_card(deck_id, &front, &back).await?;
             println!("{id}");
         }

@@ -1,0 +1,124 @@
+//! Live integration test for the slice 2a due/progress/list queries.
+//!
+//! Ignored by default (needs a live, migrated Postgres): run with
+//! `cargo test -p srs-db --test due_progress -- --ignored` and
+//! `TEST_DATABASE_URL` (or `DATABASE_URL`) set. The runtime env gate
+//! below skips gracefully when the variable is unset.
+
+use chrono::{Duration, Utc};
+use serde_json::json;
+use srs_db::{DbSession, ReviewInput};
+use uuid::Uuid;
+
+async fn connect() -> Option<DbSession> {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .ok()
+        .filter(|url| !url.is_empty());
+    match url {
+        Some(url) => DbSession::connect(&url).await.ok(),
+        None => {
+            eprintln!("SKIP: TEST_DATABASE_URL/DATABASE_URL unset");
+            None
+        }
+    }
+}
+
+fn good_review(card_id: Uuid, reviewed_at: chrono::DateTime<Utc>) -> ReviewInput {
+    ReviewInput {
+        review_id: Uuid::new_v4(),
+        card_id,
+        reviewed_at,
+        rating: 3,
+        requested_retention: 0.9,
+        interval_before: 0.0,
+        interval_after: 3.0,
+        ease_before: 2.5,
+        ease_after: 2.5,
+        stability_before: None,
+        stability_after: Some(1.5),
+        difficulty_before: None,
+        difficulty_after: Some(0.5),
+        duration_ms: 0,
+        metadata: json!({}),
+        origin_node_id: None,
+    }
+}
+
+/// create deck/card -> next_due returns it -> progress due=1 ->
+/// push_review (rating 3, interval_after 3) -> card no longer due and
+/// next_due_at ~= reviewed_at + 3 days.
+#[tokio::test]
+#[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
+async fn review_moves_due_and_updates_progress() {
+    let Some(db) = connect().await else { return };
+
+    let deck = db
+        .create_deck(&format!("due-progress {}", Uuid::new_v4()), Some("live"))
+        .await
+        .expect("create_deck");
+    let card = db
+        .create_card(deck, "front", "back")
+        .await
+        .expect("create_card");
+
+    // Fresh card is immediately due (due_at defaults to NOW()).
+    let due = db.next_due_card(deck).await.expect("next_due_card");
+    let due = due.expect("fresh card is due");
+    assert_eq!(due.id, card);
+    assert_eq!(due.deck_id, deck);
+    assert_eq!(due.front, "front");
+    assert_eq!(due.back, "back");
+    assert_eq!(due.state, "new");
+    assert!(
+        due.due_at <= Utc::now(),
+        "due card must be due now: {due:?}"
+    );
+
+    // One card total, one due, nothing scheduled into the future yet.
+    let progress = db.deck_progress(deck).await.expect("deck_progress");
+    assert_eq!(progress.due_count, 1);
+    assert_eq!(progress.total_count, 1);
+    assert_eq!(progress.next_due_at, None);
+
+    // list_decks includes the new deck.
+    let decks = db.list_decks().await.expect("list_decks");
+    assert!(decks
+        .iter()
+        .any(|d| d.id == deck && d.name.starts_with("due-progress")));
+
+    // Grade it good with a 3-day interval: it must leave the due queue.
+    let reviewed_at = Utc::now();
+    let applied = db
+        .push_review(good_review(card, reviewed_at))
+        .await
+        .expect("push_review");
+    assert!(applied, "first push must be newly applied");
+
+    let after = db
+        .next_due_card(deck)
+        .await
+        .expect("next_due_card after push");
+    assert!(
+        after.is_none(),
+        "graded card must not be due now: {after:?}"
+    );
+
+    let progress = db
+        .deck_progress(deck)
+        .await
+        .expect("deck_progress after push");
+    assert_eq!(progress.due_count, 0, "graded card left the due queue");
+    assert_eq!(progress.total_count, 1);
+    let next_due_at = progress
+        .next_due_at
+        .expect("graded card is scheduled into the future");
+    let expected = reviewed_at + Duration::days(3);
+    let drift = (next_due_at - expected).num_milliseconds().abs();
+    assert!(
+        drift < 1000,
+        "next_due_at should be ~reviewed_at + 3d: {next_due_at:?} vs {expected:?}"
+    );
+
+    db.delete_deck(deck).await.expect("cleanup delete_deck");
+}

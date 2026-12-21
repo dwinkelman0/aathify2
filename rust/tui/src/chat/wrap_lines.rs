@@ -76,11 +76,7 @@ pub fn wrap_text(text: &Text<'static>, max_width: u16) -> Vec<Line<'static>> {
 }
 
 /// Shortens `line` to at most `max_width` cells, keeping span styles.
-pub fn truncate_line(
-    line: &Line<'static>,
-    max_width: u16,
-    suffix: Option<&str>,
-) -> Line<'static> {
+pub fn truncate_line(line: &Line<'static>, max_width: u16, suffix: Option<&str>) -> Line<'static> {
     let max = max_width as usize;
     if line_width(line) as usize <= max {
         return line.clone();
@@ -135,10 +131,7 @@ fn split_line_into_words(line: &Line<'static>) -> Vec<Vec<Span<'static>>> {
         for ch in span.content.chars() {
             if ch.is_whitespace() {
                 if !fragment.is_empty() {
-                    current_word.push(Span::styled(
-                        std::mem::take(&mut fragment),
-                        span.style,
-                    ));
+                    current_word.push(Span::styled(std::mem::take(&mut fragment), span.style));
                 }
                 if !current_word.is_empty() {
                     words.push(std::mem::take(&mut current_word));

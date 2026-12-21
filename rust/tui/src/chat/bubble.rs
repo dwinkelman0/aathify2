@@ -58,8 +58,9 @@ fn render_bubble_box(
     alignment: Alignment,
     clear_first: bool,
 ) {
-    let [content] =
-        Layout::horizontal([Constraint::Length(width)]).flex(flex).areas(area);
+    let [content] = Layout::horizontal([Constraint::Length(width)])
+        .flex(flex)
+        .areas(area);
     // `Block` paints style but not symbols, so boxes that must repaint every
     // cell clear first; the padded rows then overwrite the cleared cells.
     if clear_first {
@@ -301,10 +302,7 @@ mod card_bubble {
 }
 
 fn build_label_line(label: &str) -> Line<'static> {
-    Line::from(Span::styled(
-        label.to_string(),
-        card_bubble::label_style(),
-    ))
+    Line::from(Span::styled(label.to_string(), card_bubble::label_style()))
 }
 
 /// Single bold-white style for every front row (Latin-only demo).
@@ -416,11 +414,7 @@ impl ReplyBubble {
     ///
     /// Shrink-wraps: the box hugs the widest of the quoted excerpts and the
     /// wrapped question rows, capped at the 60% container share.
-    pub fn new(
-        card: &crate::chat::card::Card,
-        question: &Text<'static>,
-        width: u16,
-    ) -> Self {
+    pub fn new(card: &crate::chat::card::Card, question: &Text<'static>, width: u16) -> Self {
         let max_width = capped_content_width(width);
         let quote_width = max_width.saturating_sub(2);
         let quote_lines = vec![
@@ -606,7 +600,10 @@ mod tests {
             "no cursor glyph is rendered after finish"
         );
         assert!(
-            !finished_bubble.style.add_modifier.contains(Modifier::ITALIC),
+            !finished_bubble
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC),
             "finished streaming bubble must not render italic"
         );
         assert!(

@@ -90,10 +90,7 @@ impl Message {
     }
 
     pub fn is_streaming_active(&self) -> bool {
-        matches!(
-            self.content,
-            MessageContent::Streaming { active: true, .. }
-        )
+        matches!(self.content, MessageContent::Streaming { active: true, .. })
     }
 
     /// Appends `chunk` to the streaming text, starting a new line at each
@@ -178,9 +175,7 @@ impl Message {
                 Alignment::Right,
                 Flex::End,
             )),
-            MessageContent::CardReview(state) => {
-                Box::new(CardBubble::new(state, width))
-            }
+            MessageContent::CardReview(state) => Box::new(CardBubble::new(state, width)),
             MessageContent::CardQuestion { card, question } => {
                 Box::new(ReplyBubble::new(card, question, width))
             }

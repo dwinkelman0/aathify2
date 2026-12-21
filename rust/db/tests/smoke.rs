@@ -67,7 +67,10 @@ async fn review_advances_card() {
     let deck = fresh_deck(&db).await;
     let card = db.create_card(deck, "front", "back").await.unwrap();
     let ok = db
-        .push_review(review_input(card, Utc::now() + chrono::Duration::minutes(1)))
+        .push_review(review_input(
+            card,
+            Utc::now() + chrono::Duration::minutes(1),
+        ))
         .await
         .unwrap();
     assert!(ok);
@@ -96,9 +99,12 @@ async fn card_delete_cascades() {
     let Some(db) = connect().await else { return };
     let deck = fresh_deck(&db).await;
     let card = db.create_card(deck, "front", "back").await.unwrap();
-    db.push_review(review_input(card, Utc::now() + chrono::Duration::minutes(1)))
-        .await
-        .unwrap();
+    db.push_review(review_input(
+        card,
+        Utc::now() + chrono::Duration::minutes(1),
+    ))
+    .await
+    .unwrap();
     db.delete_card(card).await.unwrap();
     assert_eq!(db.count_reviews_for_card(card).await.unwrap(), 0);
     cleanup(&db, deck).await;
