@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::chat::card::{CardReviewState, Rating};
-use crate::chat::message::Message;
+use crate::chat::message::{Message, MessageId};
 
 /// Gap between adjacent bubbles, in lines. Must match the `spacing` used in `render`.
 const BUBBLE_SPACING: u16 = 1;
@@ -37,30 +37,42 @@ pub struct ChatHistory {
     debug_mode: bool,
     messages: Vec<Message>,
     scroll: ScrollState,
+    next_id: MessageId,
 }
 
 impl ChatHistory {
     pub fn new(messages: impl IntoIterator<Item = Message>) -> Self {
-        Self {
+        let mut history = Self {
             debug_mode: true,
-            messages: messages.into_iter().collect_vec(),
+            messages: Vec::new(),
             scroll: ScrollState::Bottom,
+            next_id: 1,
+        };
+        for message in messages {
+            history.push_message(message);
         }
+        history
+    }
+
+    fn push_message(&mut self, mut message: Message) -> MessageId {
+        let id = self.next_id;
+        self.next_id += 1;
+        message.id = id;
+        self.messages.push(message);
+        self.scroll_to_bottom();
+        id
     }
 
     pub fn submit_user_message(&mut self, lines: Vec<Line<'static>>) {
-        self.messages.push(Message::new_user(lines));
-        self.scroll_to_bottom();
+        self.push_message(Message::new_user(lines));
     }
 
     pub fn push_assistant_message(&mut self, text: String) {
-        self.messages.push(Message::new_assistant(text));
-        self.scroll_to_bottom();
+        self.push_message(Message::new_assistant(text));
     }
 
     pub fn push_card_review(&mut self, state: CardReviewState) {
-        self.messages.push(Message::new_card_review(state));
-        self.scroll_to_bottom();
+        self.push_message(Message::new_card_review(state));
     }
 
     pub fn push_card_question(
@@ -68,9 +80,39 @@ impl ChatHistory {
         card: crate::chat::card::Card,
         question: impl Into<ratatui::text::Text<'static>>,
     ) {
-        self.messages
-            .push(Message::new_card_question(card, question));
-        self.scroll_to_bottom();
+        self.push_message(Message::new_card_question(card, question));
+    }
+
+    pub fn push_streaming_message(&mut self) -> MessageId {
+        self.push_message(Message::new_streaming())
+    }
+
+    pub fn append_to_streaming(&mut self, id: MessageId, chunk: &str) -> bool {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .find(|message| message.id == id && message.is_streaming_active())
+        {
+            message.append_streaming(chunk);
+            self.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish_streaming(&mut self, id: MessageId) -> bool {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .find(|message| message.id == id && message.is_streaming_active())
+        {
+            message.finish_streaming();
+            self.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn grade_current_card(&mut self, rating: Rating) -> bool {
@@ -373,6 +415,43 @@ mod tests {
         assert_eq!(history.scroll, ScrollState::Focused(7));
         assert!(text.contains("message 7"));
         assert!(!text.contains("message 9"));
+    }
+
+    #[test]
+    fn streaming_append_and_finish_are_id_scoped() {
+        fn stream_text(history: &ChatHistory, id: MessageId) -> String {
+            history
+                .messages
+                .iter()
+                .find(|message| message.id == id)
+                .map(|message| match &message.content {
+                    crate::chat::message::MessageContent::Streaming { text, .. } => text
+                        .lines
+                        .iter()
+                        .map(|line| line.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::from("<not streaming>"),
+                })
+                .unwrap_or_default()
+        }
+
+        let mut history = ChatHistory::new([Message::new_assistant("hello".to_string())]);
+        let first = history.push_streaming_message();
+        let second = history.push_streaming_message();
+        assert_eq!((first, second), (2, 3));
+
+        assert!(history.append_to_streaming(second, "world"));
+        assert_eq!(stream_text(&history, second), "world");
+        assert_eq!(stream_text(&history, first), "");
+        assert!(!history.append_to_streaming(9999, "nope"));
+
+        assert!(history.finish_streaming(first));
+        assert!(!history.append_to_streaming(first, "late"));
+        assert!(history.append_to_streaming(second, "!"));
+        assert_eq!(stream_text(&history, second), "world!");
+        assert!(history.finish_streaming(second));
+        assert!(!history.finish_streaming(second));
     }
 
     #[test]

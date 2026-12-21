@@ -3,13 +3,18 @@ use std::{cell::RefCell, collections::HashMap};
 use ratatui::{
     layout::{Alignment, Flex},
     style::{Color, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
 };
 
-use crate::chat::bubble::{Bubble, CardBubble, ChatBubble, InfoBubble, InfoPart, ReplyBubble};
+use crate::chat::bubble::{
+    Bubble, CardBubble, ChatBubble, InfoBubble, InfoPart, ReplyBubble, StreamingBubble,
+};
 use crate::chat::card::{Card, CardReviewState, Rating};
 
+pub type MessageId = u64;
+
 pub struct Message {
+    pub id: MessageId,
     pub content: MessageContent,
     bubble_cache: RefCell<HashMap<u16, Box<dyn Bubble>>>,
 }
@@ -22,11 +27,13 @@ pub enum MessageContent {
     Info(Line<'static>),
     CardReview(CardReviewState),
     CardQuestion { card: Card, question: Text<'static> },
+    Streaming { text: Text<'static>, active: bool },
 }
 
 impl Message {
     pub fn new_assistant(text: impl Into<Text<'static>>) -> Self {
         Self {
+            id: 0,
             content: MessageContent::AssistantResponse(text.into()),
             bubble_cache: RefCell::new(HashMap::new()),
         }
@@ -34,6 +41,7 @@ impl Message {
 
     pub fn new_user(lines: Vec<Line<'static>>) -> Self {
         Self {
+            id: 0,
             content: MessageContent::UserRequest(lines),
             bubble_cache: RefCell::new(HashMap::new()),
         }
@@ -41,6 +49,7 @@ impl Message {
 
     pub fn new_info(line: impl Into<Line<'static>>) -> Self {
         Self {
+            id: 0,
             content: MessageContent::Info(line.into()),
             bubble_cache: RefCell::new(HashMap::new()),
         }
@@ -48,6 +57,7 @@ impl Message {
 
     pub fn new_card_review(state: CardReviewState) -> Self {
         Self {
+            id: 0,
             content: MessageContent::CardReview(state),
             bubble_cache: RefCell::new(HashMap::new()),
         }
@@ -55,11 +65,76 @@ impl Message {
 
     pub fn new_card_question(card: Card, question: impl Into<Text<'static>>) -> Self {
         Self {
+            id: 0,
             content: MessageContent::CardQuestion {
                 card,
                 question: question.into(),
             },
             bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn new_streaming() -> Self {
+        Self {
+            id: 0,
+            content: MessageContent::Streaming {
+                text: Text::default(),
+                active: true,
+            },
+            bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        matches!(self.content, MessageContent::Streaming { .. })
+    }
+
+    pub fn is_streaming_active(&self) -> bool {
+        matches!(
+            self.content,
+            MessageContent::Streaming { active: true, .. }
+        )
+    }
+
+    /// Appends `chunk` to the streaming text, starting a new line at each
+    /// `\n`. Returns false when this message is not streaming.
+    pub fn append_streaming(&mut self, chunk: &str) -> bool {
+        if let MessageContent::Streaming { text, .. } = &mut self.content {
+            let mut parts = chunk.split('\n');
+            if let Some(first) = parts.next() {
+                if first.is_empty() {
+                    if text.lines.is_empty() {
+                        text.lines.push(Line::default());
+                    }
+                } else if text.lines.is_empty() {
+                    text.lines.push(Line::from(first.to_string()));
+                } else if let Some(last) = text.lines.last_mut() {
+                    last.spans.push(Span::raw(first.to_string()));
+                }
+                for part in parts {
+                    if part.is_empty() {
+                        text.lines.push(Line::default());
+                    } else {
+                        text.lines.push(Line::from(part.to_string()));
+                    }
+                }
+            }
+            self.bubble_cache.borrow_mut().clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the stream done so the cursor disappears. Returns false when
+    /// this message is not streaming.
+    pub fn finish_streaming(&mut self) -> bool {
+        if let MessageContent::Streaming { active, .. } = &mut self.content {
+            *active = false;
+            self.bubble_cache.borrow_mut().clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -108,6 +183,9 @@ impl Message {
             }
             MessageContent::CardQuestion { card, question } => {
                 Box::new(ReplyBubble::new(card, question, width))
+            }
+            MessageContent::Streaming { text, active } => {
+                Box::new(StreamingBubble::new(text, *active, width))
             }
             MessageContent::Info(line) => Box::new(InfoBubble::new(
                 InfoPart {

@@ -1,7 +1,7 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Clear, Padding, Paragraph, Widget},
 };
@@ -132,6 +132,79 @@ impl Bubble for ChatBubble {
             self.lines.clone(),
             self.alignment,
             false,
+        );
+    }
+}
+
+/// Snapshot renderer over in-progress assistant text.
+///
+/// Same left/start placement and blue/white style as an assistant
+/// [`ChatBubble`]; while `active` every row renders italic to mark the
+/// reply as still in progress, and no cursor glyph is drawn. Each
+/// snapshot is sized on its own, so rows are padded and the box is
+/// cleared to survive shrink/grow between ticks.
+#[derive(Debug, Clone)]
+pub struct StreamingBubble {
+    lines: Vec<Line<'static>>,
+    content_width: u16,
+    style: Style,
+}
+
+mod streaming {
+    use super::*;
+    pub(super) fn base_style() -> Style {
+        Style::new().bg(Color::Blue).fg(Color::White)
+    }
+    /// Italic marks the snapshot as still in progress; finished
+    /// snapshots render upright like a plain assistant reply.
+    pub(super) fn active_style(active: bool) -> Style {
+        if active {
+            base_style().add_modifier(Modifier::ITALIC)
+        } else {
+            base_style()
+        }
+    }
+}
+
+impl StreamingBubble {
+    /// `width` is that of the container in which the bubble resides.
+    /// `active` marks the snapshot as in progress: every row renders
+    /// italic while streaming and upright once finished. No cursor glyph
+    /// is rendered in either state.
+    pub fn new(text: &Text<'static>, active: bool, width: u16) -> Self {
+        let max_width = capped_content_width(width);
+        let mut lines = wrap_text(text, max_width);
+        let content_width = max_line_width(&lines);
+        pad_rows_to_width(&mut lines, content_width);
+        Self {
+            lines,
+            content_width,
+            style: streaming::active_style(active),
+        }
+    }
+}
+
+impl Bubble for StreamingBubble {
+    fn get_width(&self) -> u16 {
+        bubble_width(self.content_width, BUBBLE_H_PAD)
+    }
+
+    fn get_height(&self) -> u16 {
+        bubble_height(self.lines.len(), BUBBLE_V_PAD)
+    }
+
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        render_bubble_box(
+            area,
+            buf,
+            self.get_width(),
+            Flex::Start,
+            self.style,
+            BUBBLE_H_PAD,
+            BUBBLE_V_PAD,
+            self.lines.clone(),
+            Alignment::Left,
+            true,
         );
     }
 }
@@ -479,6 +552,79 @@ mod tests {
         let long_bubble = CardBubble::new(&long, 100);
         assert_eq!(short_bubble.get_width(), long_bubble.get_width());
         assert_eq!(short_bubble.content_width, long_bubble.content_width);
+    }
+
+    #[test]
+    fn streaming_append_grows_and_finish_flips_active_without_cursor() {
+        use crate::chat::message::{Message, MessageContent};
+
+        let mut message = Message::new_streaming();
+        assert!(message.append_streaming("hello"));
+        assert!(message.append_streaming(" world"));
+        let (text, active) = match &message.content {
+            MessageContent::Streaming { text, active } => (text.clone(), *active),
+            _ => panic!("expected streaming message"),
+        };
+        assert!(active);
+        let active_bubble = StreamingBubble::new(&text, active, 100);
+        let shown = active_bubble
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("hello world"), "append must grow content");
+        assert!(
+            !shown.contains("▌"),
+            "no cursor glyph is rendered while active"
+        );
+        assert!(
+            active_bubble.style.add_modifier.contains(Modifier::ITALIC),
+            "active streaming bubble must render italic"
+        );
+        assert!(
+            render_all_cells_italic(&active_bubble),
+            "every row of an active bubble must render italic"
+        );
+
+        assert!(message.finish_streaming());
+        let (text, active) = match &message.content {
+            MessageContent::Streaming { text, active } => (text.clone(), *active),
+            _ => panic!("expected streaming message"),
+        };
+        assert!(!active);
+        let finished_bubble = StreamingBubble::new(&text, active, 100);
+        let shown = finished_bubble
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("hello world"));
+        assert!(
+            !shown.contains("▌"),
+            "no cursor glyph is rendered after finish"
+        );
+        assert!(
+            !finished_bubble.style.add_modifier.contains(Modifier::ITALIC),
+            "finished streaming bubble must not render italic"
+        );
+        assert!(
+            !render_all_cells_italic(&finished_bubble),
+            "no row of a finished bubble may render italic"
+        );
+    }
+
+    /// The bubble box paints its style over the whole area and span
+    /// styling never clears it, so every rendered row inherits the
+    /// bubble style: all cells italic while active.
+    fn render_all_cells_italic(bubble: &StreamingBubble) -> bool {
+        let area = Rect::new(0, 0, bubble.get_width(), bubble.get_height());
+        let mut buf = Buffer::empty(area);
+        bubble.render(area, &mut buf);
+        buf.content
+            .iter()
+            .all(|cell| cell.modifier.contains(Modifier::ITALIC))
     }
 
     #[test]
