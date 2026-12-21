@@ -2,8 +2,10 @@ use std::{cell::RefCell, collections::HashMap};
 
 use ratatui::text::{Line, Span, Text};
 
+use crate::agent::{PostActionChoice, ProposalChoice, ProposalOutcome, ToolCall};
 use crate::chat::bubble::{
-    Bubble, CardBubble, ChatBubble, InfoBubble, ReplyBubble, StreamingBubble,
+    Bubble, CardBubble, ChatBubble, ContinuePromptBubble, InfoBubble, ProposalBubble, ReplyBubble,
+    StreamingBubble,
 };
 use crate::chat::card::{Card, CardReviewState, Rating};
 
@@ -22,8 +24,24 @@ pub enum MessageContent {
     UserRequest(Vec<Line<'static>>),
     Info(Line<'static>),
     CardReview(CardReviewState),
-    CardQuestion { card: Card, question: Text<'static> },
-    Streaming { text: Text<'static>, active: bool },
+    CardQuestion {
+        card: Card,
+        question: Text<'static>,
+    },
+    Streaming {
+        text: Text<'static>,
+        active: bool,
+    },
+    ToolProposal {
+        call: ToolCall,
+        outcome: ProposalOutcome,
+    },
+    ContinuePrompt {
+        summary: String,
+        suggest_label: String,
+        selection: PostActionChoice,
+        chosen: Option<PostActionChoice>,
+    },
 }
 
 impl Message {
@@ -78,6 +96,109 @@ impl Message {
                 active: true,
             },
             bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// A proposed tool call awaiting approval: starts pending with the
+    /// `Yes` choice selected, so pressing Enter approves it.
+    pub fn new_tool_proposal(call: ToolCall) -> Self {
+        Self {
+            id: 0,
+            content: MessageContent::ToolProposal {
+                call,
+                outcome: ProposalOutcome::Pending {
+                    selection: ProposalChoice::Yes,
+                },
+            },
+            bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_tool_proposal(&self) -> bool {
+        matches!(self.content, MessageContent::ToolProposal { .. })
+    }
+
+    /// Move the dialogue selection of a pending proposal. Returns false
+    /// when this message is not a proposal or is no longer pending.
+    pub fn set_proposal_selection(&mut self, choice: ProposalChoice) -> bool {
+        if let MessageContent::ToolProposal {
+            outcome: ProposalOutcome::Pending { selection },
+            ..
+        } = &mut self.content
+        {
+            *selection = choice;
+            self.bubble_cache.borrow_mut().clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolve a proposal with `outcome` (approved, rejected, modified, or
+    /// failed). Returns false when this message is not a proposal.
+    pub fn resolve_proposal(&mut self, outcome: ProposalOutcome) -> bool {
+        if let MessageContent::ToolProposal { outcome: slot, .. } = &mut self.content {
+            *slot = outcome;
+            self.bubble_cache.borrow_mut().clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A post-action prompt after an approved tool call: starts pending
+    /// with `ContinueReview` selected, so Enter resumes review.
+    pub fn new_continue_prompt(
+        summary: impl Into<String>,
+        suggest_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: 0,
+            content: MessageContent::ContinuePrompt {
+                summary: summary.into(),
+                suggest_label: suggest_label.into(),
+                selection: PostActionChoice::ContinueReview,
+                chosen: None,
+            },
+            bubble_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_continue_prompt(&self) -> bool {
+        matches!(self.content, MessageContent::ContinuePrompt { .. })
+    }
+
+    /// Move the post-action selection. Returns false when this message
+    /// is not an unresolved continue prompt.
+    pub fn set_continue_selection(&mut self, choice: PostActionChoice) -> bool {
+        if let MessageContent::ContinuePrompt {
+            selection, chosen, ..
+        } = &mut self.content
+        {
+            if chosen.is_some() {
+                return false;
+            }
+            *selection = choice;
+            self.bubble_cache.borrow_mut().clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolve a post-action prompt under `choice`. Returns false when
+    /// this message is not a continue prompt.
+    pub fn resolve_continue_prompt(&mut self, choice: PostActionChoice) -> bool {
+        if let MessageContent::ContinuePrompt {
+            selection, chosen, ..
+        } = &mut self.content
+        {
+            *selection = choice;
+            *chosen = Some(choice);
+            self.bubble_cache.borrow_mut().clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -182,6 +303,21 @@ impl Message {
                 Box::new(StreamingBubble::new(text, *active, width))
             }
             MessageContent::Info(line) => Box::new(InfoBubble::new(line.clone(), width)),
+            MessageContent::ToolProposal { call, outcome } => {
+                Box::new(ProposalBubble::new(call, outcome, width))
+            }
+            MessageContent::ContinuePrompt {
+                summary,
+                suggest_label,
+                selection,
+                chosen,
+            } => Box::new(ContinuePromptBubble::new(
+                summary,
+                suggest_label,
+                *selection,
+                *chosen,
+                width,
+            )),
         }
     }
 

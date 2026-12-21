@@ -8,6 +8,7 @@ use ratatui::{
     Frame,
 };
 
+use crate::agent::{PostActionChoice, ProposalChoice, ProposalOutcome, ToolCall};
 use crate::chat::card::{CardReviewState, Rating};
 use crate::chat::message::{Message, MessageId};
 
@@ -126,6 +127,95 @@ impl ChatHistory {
         } else {
             false
         }
+    }
+
+    /// Push a pending tool proposal (selection defaults to `Yes`) and
+    /// return its message id.
+    pub fn push_tool_proposal(&mut self, call: ToolCall) -> MessageId {
+        self.push_message(Message::new_tool_proposal(call))
+    }
+
+    /// Move the selection of the proposal with `id`. Returns false when no
+    /// such message exists or it is no longer pending.
+    pub fn set_proposal_selection(&mut self, id: MessageId, choice: ProposalChoice) -> bool {
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
+            message.set_proposal_selection(choice)
+        } else {
+            false
+        }
+    }
+
+    /// Resolve the proposal with `id` under `outcome`. Returns false when
+    /// no such message exists or it is not a tool proposal.
+    pub fn resolve_tool_proposal(&mut self, id: MessageId, outcome: ProposalOutcome) -> bool {
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
+            message.resolve_proposal(outcome)
+        } else {
+            false
+        }
+    }
+
+    /// The newest still-pending tool proposal — its id, proposed call, and
+    /// current selection — or `None` when no proposal awaits a choice.
+    pub fn pending_tool_proposal(&self) -> Option<(MessageId, ToolCall, ProposalChoice)> {
+        self.messages.iter().rev().find_map(|message| {
+            if let crate::chat::message::MessageContent::ToolProposal {
+                call,
+                outcome: ProposalOutcome::Pending { selection },
+            } = &message.content
+            {
+                Some((message.id, call.clone(), *selection))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Push a pending post-action prompt (selection defaults to
+    /// `ContinueReview`) and return its message id.
+    pub fn push_continue_prompt(
+        &mut self,
+        summary: impl Into<String>,
+        suggest_label: impl Into<String>,
+    ) -> MessageId {
+        self.push_message(Message::new_continue_prompt(summary, suggest_label))
+    }
+
+    /// Move the selection of the continue prompt with `id`. Returns
+    /// false when no such message exists or it is already resolved.
+    pub fn set_continue_selection(&mut self, id: MessageId, choice: PostActionChoice) -> bool {
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
+            message.set_continue_selection(choice)
+        } else {
+            false
+        }
+    }
+
+    /// Resolve the continue prompt with `id` under `choice`. Returns
+    /// false when no such message exists or it is not a continue prompt.
+    pub fn resolve_continue_prompt(&mut self, id: MessageId, choice: PostActionChoice) -> bool {
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
+            message.resolve_continue_prompt(choice)
+        } else {
+            false
+        }
+    }
+
+    /// The newest still-pending continue prompt — its id and current
+    /// selection — or `None` when no prompt awaits a choice.
+    pub fn pending_continue_prompt(&self) -> Option<(MessageId, PostActionChoice)> {
+        self.messages.iter().rev().find_map(|message| {
+            if let crate::chat::message::MessageContent::ContinuePrompt {
+                selection,
+                chosen: None,
+                ..
+            } = &message.content
+            {
+                Some((message.id, *selection))
+            } else {
+                None
+            }
+        })
     }
 
     /// Grade the most recent card review, recording the planned interval

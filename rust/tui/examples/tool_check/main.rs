@@ -137,6 +137,7 @@ async fn run_add_deck_case(client: &Client<OpenAIConfig>, model: &str) -> Result
         model,
         "You have access to deck tools. Call the add_deck tool to add the deck the user describes.",
         "Add a new deck named 'Fruits' with the description 'Fruit vocabulary'. Use the add_deck tool.",
+        &mut |_| {},
     )
     .await
     .map_err(format_provider_error_chain)?;
@@ -158,6 +159,7 @@ async fn run_no_tool_case(client: &Client<OpenAIConfig>, model: &str) -> Result<
         model,
         "You are a helpful assistant.",
         "What is 2+2? Reply with just the number. Do not use any tools.",
+        &mut |_| {},
     )
     .await
     .map_err(format_provider_error_chain)?;
