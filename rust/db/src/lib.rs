@@ -98,6 +98,14 @@ pub struct CardTag {
     pub tag_name: String,
 }
 
+/// One day of the workload forecast: expected reviews at `day_offset`
+/// days from today (prototype Good-path simulation, see SQL).
+#[derive(Debug, PartialEq, Clone)]
+pub struct DayForecast {
+    pub day_offset: i32,
+    pub expected_cards: f64,
+}
+
 /// Due/total card counts plus the next future due time for one deck.
 #[derive(Debug, PartialEq, Clone)]
 pub struct DeckProgress {
@@ -498,6 +506,32 @@ impl DbSession {
             )
             .await?;
         Ok(())
+    }
+
+    /// Expected reviews per day over the next `days` days for cards
+    /// matching the study filter (prototype Good-path simulation with a
+    /// lapse-repeat expectation; see the SQL function).
+    pub async fn deck_workload_forecast(
+        &self,
+        deck_ids: &[Uuid],
+        tag_filter: &JsonValue,
+        profile: &str,
+        days: i32,
+    ) -> Result<Vec<DayForecast>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT * FROM deck_workload_forecast($1, $2, $3, $4)",
+                &[&deck_ids, &tag_filter, &profile, &days],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| DayForecast {
+                day_offset: row.get(0),
+                expected_cards: row.get(1),
+            })
+            .collect())
     }
 
     /// Like [`deck_review_status`](Self::deck_review_status) but counting

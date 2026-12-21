@@ -238,3 +238,82 @@ BEGIN
     WHERE c.id = p_card_id;
 END;
 $$ LANGUAGE plpgsql;
+
+-- deck_workload_forecast(p_deck_ids, p_tag_filter, p_profile_name, p_days):
+-- expected reviews per day over the next p_days days for cards matching
+-- the study filter. Prototype model, not FSRS-accurate: each card is
+-- simulated along the Good path (rating 3, incl. the growth-floor wrap)
+-- from its current due_at/interval/ease, counting 1/(1-0.15) expected
+-- reviews per scheduled event — a geometric lapse-repeat expectation at
+-- a 15% lapse rate (fresh/lapse Again repeats land same-day because
+-- profile Again intervals are << 1 day, so the factor is applied per
+-- scheduled event as the approximation). Day buckets are whole days
+-- from date_trunc('day', NOW()); the simulation stops at the horizon
+-- end (or 100 steps per card). Unknown profile raises (STRICT), like
+-- plan_review.
+CREATE OR REPLACE FUNCTION deck_workload_forecast(
+  p_deck_ids     UUID[],
+  p_tag_filter   JSONB,
+  p_profile_name TEXT,
+  p_days         INT
+) RETURNS TABLE (
+  day_offset     INT,
+  expected_cards DOUBLE PRECISION
+) AS $$
+DECLARE
+  pr review_profiles%ROWTYPE;
+  v_day0 TIMESTAMPTZ := date_trunc('day', NOW());
+  v_horizon TIMESTAMPTZ;
+  v_counts DOUBLE PRECISION[];
+  v_card RECORD;
+  v_due TIMESTAMPTZ;
+  v_interval DOUBLE PRECISION;
+  v_next DOUBLE PRECISION;
+  v_offset INT;
+  v_steps INT;
+  c_repeat CONSTANT DOUBLE PRECISION := 1.0 / (1.0 - 0.15);
+BEGIN
+  SELECT * INTO STRICT pr
+    FROM review_profiles
+   WHERE name = p_profile_name;
+
+  v_horizon := v_day0 + p_days * interval '1 day';
+  v_counts := ARRAY_FILL(0.0::DOUBLE PRECISION, ARRAY[GREATEST(p_days, 0)]);
+
+  FOR v_card IN
+    SELECT c.due_at, c.interval_days, c.ease_factor
+      FROM cards c
+     WHERE card_in_study_filter(c.id, p_deck_ids, p_tag_filter)
+  LOOP
+    v_due := v_card.due_at;
+    v_interval := v_card.interval_days;
+    v_steps := 0;
+    WHILE v_due < v_horizon AND v_steps < 100 LOOP
+      v_offset := GREATEST(
+        0,
+        floor(extract(epoch FROM (v_due - v_day0)) / 86400)::INT
+      );
+      IF v_offset < p_days THEN
+        v_counts[v_offset + 1] := v_counts[v_offset + 1] + c_repeat;
+      END IF;
+      v_next := GREATEST(
+        CASE
+          WHEN v_interval <= 0 THEN pr.good_first_days
+          ELSE v_interval * v_card.ease_factor
+        END,
+        CASE
+          WHEN v_interval > 0 THEN v_interval + pr.growth_floor_days
+          ELSE 0.0
+        END
+      );
+      v_due := v_due + v_next * interval '1 day';
+      v_interval := v_next;
+      v_steps := v_steps + 1;
+    END LOOP;
+  END LOOP;
+
+  RETURN QUERY
+    SELECT gs, v_counts[gs + 1]
+      FROM generate_series(0, GREATEST(p_days, 1) - 1) AS gs;
+END;
+$$ LANGUAGE plpgsql;

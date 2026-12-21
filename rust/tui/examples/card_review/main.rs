@@ -43,7 +43,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use serde_json::{json, Map, Value as JsonValue};
-use srs_db::{DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
+use srs_db::{DayForecast, DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::agent::{
     AddCardArgs, AddDeckArgs, DriverEvent, PendingToolCall, PostActionChoice, ProposalChoice,
     ProposalOutcome, ProviderConfig, RigDriver, RigMessage, SetCardTagsArgs, TagValue, ToolCall,
@@ -373,6 +373,9 @@ struct App {
     /// card push, grade, and deck change. `None` until the first successful
     /// refresh; a database that goes down keeps the last counts on screen.
     status: Option<DeckReviewStatus>,
+    /// Latest workload forecast for the status bar outlook segment;
+    /// `None` until the first successful refresh.
+    forecast: Option<Vec<DayForecast>>,
     /// Code-level review timing config (no settings UI), passed to SQL
     /// on every `plan_review`/`deck_review_status` call.
     timing: ReviewTiming,
@@ -785,7 +788,25 @@ fn truncate_error(err: &anyhow::Error) -> String {
 /// chip says when the deck resumes, worded and colored by the same
 /// card.rs thresholds. Colors apply by bucket identity regardless of
 /// count, zero included.
-fn status_line(status: &DeckReviewStatus, now: DateTime<Utc>) -> Line<'static> {
+/// (max, avg) expected cards per day over a forecast's horizon.
+fn workload_summary(forecast: &[DayForecast]) -> (f64, f64) {
+    let max = forecast
+        .iter()
+        .map(|day| day.expected_cards)
+        .fold(0.0, f64::max);
+    let avg = if forecast.is_empty() {
+        0.0
+    } else {
+        forecast.iter().map(|day| day.expected_cards).sum::<f64>() / forecast.len() as f64
+    };
+    (max, avg)
+}
+
+fn status_line(
+    status: &DeckReviewStatus,
+    now: DateTime<Utc>,
+    forecast: Option<&[DayForecast]>,
+) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = [
         (
             SOON_COLOR,
@@ -826,6 +847,15 @@ fn status_line(status: &DeckReviewStatus, now: DateTime<Utc>) -> Line<'static> {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+    }
+    if let Some(forecast) = forecast.filter(|forecast| !forecast.is_empty()) {
+        let (max, avg) = workload_summary(forecast);
+        spans.push(Span::raw(format!(
+            "  {}d outlook: max {}/day · avg {}/day  ",
+            forecast.len(),
+            max.ceil() as i64,
+            avg.ceil() as i64
+        )));
     }
     Line::from(spans)
 }
@@ -873,6 +903,7 @@ impl App {
             dialog: None,
             study_filter: StudyFilter::default(),
             status: None,
+            forecast: None,
             timing: ReviewTiming::default(),
             agent_stream: None,
             pending_submits: VecDeque::new(),
@@ -1024,6 +1055,20 @@ impl App {
             })
         }) {
             DbOutcome::Success(status) => self.status = Some(status),
+            DbOutcome::Down => {}
+            DbOutcome::Failed(_) => {}
+        }
+        let days = self.timing.forecast_days as i32;
+        match self.db_with_retry(|db| {
+            let deck_ids = deck_ids.clone();
+            let tag_filter = tag_filter.clone();
+            let profile = profile.clone();
+            Box::pin(async move {
+                db.deck_workload_forecast(&deck_ids, &tag_filter, &profile, days)
+                    .await
+            })
+        }) {
+            DbOutcome::Success(forecast) => self.forecast = Some(forecast),
             DbOutcome::Down => {}
             DbOutcome::Failed(_) => {}
         }
@@ -2333,7 +2378,10 @@ impl App {
             next_due_at: None,
         };
         let status = self.status.as_ref().unwrap_or(&zeroed);
-        frame.render_widget(Paragraph::new(status_line(status, Utc::now())), area);
+        frame.render_widget(
+            Paragraph::new(status_line(status, Utc::now(), self.forecast.as_deref())),
+            area,
+        );
     }
 
     fn render_guide_bar(&self, frame: &mut Frame, area: Rect) {
@@ -3272,7 +3320,7 @@ mod tests {
     #[test]
     fn status_line_colors_each_bucket_chip() {
         let now = Utc::now();
-        let line = status_line(&make_status(2, 5, 7, None), now);
+        let line = status_line(&make_status(2, 5, 7, None), now, None);
         let chips: Vec<&Span<'static>> = line.spans.iter().collect();
         assert_eq!(chips.len(), 3, "three chips with no separator spans");
         assert_eq!(chips[0].content.to_string(), "  Due now: 2  ");
@@ -3306,7 +3354,7 @@ mod tests {
         );
         // Colors follow the bucket identity, not the count: zeroed chips
         // keep their colors.
-        let zeroed = status_line(&make_status(0, 0, 0, None), now);
+        let zeroed = status_line(&make_status(0, 0, 0, None), now, None);
         assert_eq!(zeroed.spans[0].style.bg, Some(SOON_COLOR));
     }
 
@@ -3320,7 +3368,11 @@ mod tests {
         let now = Utc::now();
 
         // Three days out: green, worded in whole days.
-        let line = status_line(&make_status(0, 0, 12, Some(now + Duration::days(3))), now);
+        let line = status_line(
+            &make_status(0, 0, 12, Some(now + Duration::days(3))),
+            now,
+            None,
+        );
         assert_eq!(line.spans.len(), 4);
         assert_eq!(line.spans[3].content.to_string(), "  Next card due in 3d  ");
         assert_eq!(line.spans[3].style.bg, Some(Color::LightGreen));
@@ -3348,7 +3400,11 @@ mod tests {
         );
 
         // Three hours out: yellow, worded in hours.
-        let line = status_line(&make_status(0, 0, 0, Some(now + Duration::hours(3))), now);
+        let line = status_line(
+            &make_status(0, 0, 0, Some(now + Duration::hours(3))),
+            now,
+            None,
+        );
         assert_eq!(line.spans.len(), 4);
         assert_eq!(line.spans[3].content.to_string(), "  Next card due in 3h  ");
         assert_eq!(line.spans[3].style.bg, Some(Color::LightYellow));
@@ -3357,6 +3413,7 @@ mod tests {
         let line = status_line(
             &make_status(0, 0, 0, Some(now + Duration::minutes(30))),
             now,
+            None,
         );
         assert_eq!(line.spans.len(), 4);
         assert_eq!(
@@ -3367,12 +3424,53 @@ mod tests {
 
         // Cards due now: the fourth chip stays hidden even with a
         // scheduled next card.
-        let line = status_line(&make_status(1, 0, 0, Some(now + Duration::days(3))), now);
+        let line = status_line(
+            &make_status(1, 0, 0, Some(now + Duration::days(3))),
+            now,
+            None,
+        );
         assert_eq!(line.spans.len(), 3);
 
         // Completed deck with nothing scheduled ahead: three chips.
-        let line = status_line(&make_status(0, 0, 0, None), now);
+        let line = status_line(&make_status(0, 0, 0, None), now, None);
         assert_eq!(line.spans.len(), 3);
+    }
+
+    #[test]
+    fn status_line_appends_forecast_outlook_with_ceiled_max_and_avg() {
+        let now = Utc::now();
+        let forecast = vec![
+            DayForecast {
+                day_offset: 0,
+                expected_cards: 10.5,
+            },
+            DayForecast {
+                day_offset: 1,
+                expected_cards: 0.0,
+            },
+            DayForecast {
+                day_offset: 2,
+                expected_cards: 3.0,
+            },
+        ];
+        assert_eq!(workload_summary(&forecast), (10.5, 4.5));
+
+        let line = status_line(&make_status(1, 0, 0, None), now, Some(&forecast));
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect::<String>();
+        assert!(text.contains("3d outlook: max 11/day"), "{text}");
+        assert!(text.contains("avg 5/day"), "{text}");
+
+        let no_forecast = status_line(&make_status(1, 0, 0, None), now, None);
+        let no_text = no_forecast
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect::<String>();
+        assert!(!no_text.contains("outlook"), "{no_text}");
     }
 
     /// Fake URLs only: the admin env value wins; otherwise `DATABASE_URL`

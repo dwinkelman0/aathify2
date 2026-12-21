@@ -111,6 +111,26 @@ async fn review_moves_due_and_updates_progress() {
         .expect("push_review");
     assert!(applied, "first push must be newly applied");
 
+    // Workload forecast after the Good push (3-day interval): the card
+    // is next due on day 3, counted once with the lapse-repeat
+    // expectation 1/(1-0.15) ~= 1.176; the following Good step
+    // (3 * 2.5 = 7.5d) lands beyond the 7-day horizon.
+    let forecast = db
+        .deck_workload_forecast(&[deck], &json!({}), "default", 7)
+        .await
+        .expect("deck_workload_forecast");
+    assert_eq!(forecast.len(), 7, "{forecast:?}");
+    let day3 = forecast[3].expected_cards;
+    assert!(
+        (day3 - 1.0 / 0.85).abs() < 0.01,
+        "day 3 should carry one expected review (with repeats): {forecast:?}"
+    );
+    let max_expected = forecast
+        .iter()
+        .map(|day| day.expected_cards)
+        .fold(0.0, f64::max);
+    assert!(max_expected >= day3);
+
     let after = db
         .next_due_card(deck)
         .await

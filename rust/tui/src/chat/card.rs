@@ -59,12 +59,15 @@ pub const NEXT_REVIEW_SOON_WINDOW: Duration = Duration::from_secs(6 * 3600);
 #[derive(Debug, Clone)]
 pub struct ReviewTiming {
     pub profile: String,
+    /// Horizon in days for the workload forecast shown in the status bar.
+    pub forecast_days: u32,
 }
 
 impl Default for ReviewTiming {
     fn default() -> Self {
         Self {
             profile: String::from("anki"),
+            forecast_days: 7,
         }
     }
 }
