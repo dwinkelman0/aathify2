@@ -670,11 +670,13 @@ mod proposal {
             ToolCall::AddDeck(_) => "NEW DECK",
             ToolCall::AddCard(_) => "NEW CARD",
             ToolCall::SetCardTags(_) => "SET TAGS",
+            ToolCall::UpdateDeckDescription(_) => "EDIT DECK",
         }
     }
     pub(super) fn accent(call: &ToolCall) -> Color {
         match call {
             ToolCall::AddDeck(_) => Color::LightGreen,
+            ToolCall::UpdateDeckDescription(_) => Color::LightYellow,
             ToolCall::AddCard(_) | ToolCall::SetCardTags(_) => Color::LightBlue,
         }
     }
@@ -840,6 +842,20 @@ impl ProposalBubble {
                         proposal::dim_style(),
                     ));
                 }
+            }
+            ToolCall::UpdateDeckDescription(args) => {
+                lines.push(build_bar_quote_line(
+                    &args.deck_name,
+                    quote_width,
+                    accent,
+                    proposal::name_style(),
+                ));
+                lines.push(build_bar_quote_line(
+                    &format!("Description: {}", args.description),
+                    quote_width,
+                    accent,
+                    proposal::dim_style(),
+                ));
             }
             ToolCall::SetCardTags(args) => {
                 lines.push(build_bar_quote_line(
@@ -1245,7 +1261,7 @@ mod tests {
 
     #[test]
     fn proposal_bubble_flavors_pending_and_outcome() {
-        use crate::agent::{AddCardArgs, AddDeckArgs};
+        use crate::agent::{AddCardArgs, AddDeckArgs, UpdateDeckDescriptionArgs};
 
         fn bubble_text(bubble: &ProposalBubble) -> String {
             bubble
@@ -1322,6 +1338,18 @@ mod tests {
             .find(|span| span.content.contains("NEW CARD"))
             .expect("card label chip span");
         assert_eq!(card_label.content.to_string(), " NEW CARD ");
+
+        let update_call = ToolCall::UpdateDeckDescription(UpdateDeckDescriptionArgs {
+            deck_name: "Fruits".to_string(),
+            description: "All about fruit".to_string(),
+        });
+        let update_bubble = ProposalBubble::new(&update_call, &pending, 100);
+        let update_text = bubble_text(&update_bubble);
+        assert!(update_text.contains("EDIT DECK"), "edit label must show");
+        assert!(
+            update_text.contains("Description: All about fruit"),
+            "description must be quoted"
+        );
         assert_eq!(card_label.style.bg, Some(Color::LightBlue));
         assert_eq!(card_label.style.fg, Some(Color::Black));
         assert!(card_label.style.add_modifier.contains(Modifier::BOLD));

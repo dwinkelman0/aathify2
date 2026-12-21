@@ -152,6 +152,17 @@ impl DbSession {
     }
 
     /// Delete a deck (cascades to cards).
+    /// Replace one deck's description.
+    pub async fn update_deck_description(&self, deck_id: Uuid, description: &str) -> Result<()> {
+        self.client
+            .execute(
+                "SELECT update_deck_description($1, $2)",
+                &[&deck_id, &description],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn delete_deck(&self, id: Uuid) -> Result<()> {
         self.client
             .execute("SELECT delete_deck($1)", &[&id])

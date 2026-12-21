@@ -27,6 +27,14 @@ CREATE OR REPLACE FUNCTION rename_deck(
   UPDATE decks SET name = p_name WHERE id = p_id;
 $$ LANGUAGE SQL;
 
+-- Deck description edits (AI update_deck_description tool + human picker form).
+CREATE OR REPLACE FUNCTION update_deck_description(
+  p_deck_id    UUID,
+  p_description TEXT
+) RETURNS VOID AS $$
+  UPDATE decks SET description = p_description WHERE id = p_deck_id;
+$$ LANGUAGE SQL;
+
 CREATE OR REPLACE FUNCTION delete_deck(p_id UUID)
 RETURNS VOID AS $$
   DELETE FROM decks WHERE id = p_id;

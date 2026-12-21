@@ -33,6 +33,9 @@ pub enum ToolCall {
     /// Replace the tags of an existing card (matched by deck + front).
     #[serde(rename = "set_card_tags")]
     SetCardTags(SetCardTagsArgs),
+    /// Update an existing deck's description (matched by name).
+    #[serde(rename = "update_deck_description")]
+    UpdateDeckDescription(UpdateDeckDescriptionArgs),
 }
 
 /// One dynamic tag assignment: a `key` (tag axis, e.g. `part_of_speech`)
@@ -64,6 +67,14 @@ pub struct AddCardArgs {
     pub tags: Vec<TagValue>,
 }
 
+/// Arguments for [`ToolCall::UpdateDeckDescription`]: `deck_name` identifies
+/// the deck, `description` replaces its description text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateDeckDescriptionArgs {
+    pub deck_name: String,
+    pub description: String,
+}
+
 /// Arguments for [`ToolCall::SetCardTags`]: `deck_name` + `front` identify
 /// the card, `tags` replace its values per key mentioned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +92,7 @@ impl ToolCall {
             ToolCall::AddDeck(_) => "add_deck",
             ToolCall::AddCard(_) => "add_card",
             ToolCall::SetCardTags(_) => "set_card_tags",
+            ToolCall::UpdateDeckDescription(_) => "update_deck_description",
         }
     }
 
@@ -95,6 +107,9 @@ impl ToolCall {
             }
             ToolCall::SetCardTags(args) => {
                 serde_json::to_string(args).expect("set_card_tags args always serialize")
+            }
+            ToolCall::UpdateDeckDescription(args) => {
+                serde_json::to_string(args).expect("update_deck_description args always serialize")
             }
         }
     }
@@ -184,6 +199,10 @@ pub fn parse_function_call(name: &str, arguments: &str) -> anyhow::Result<ToolCa
             serde_json::from_str(arguments)
                 .with_context(|| format!("invalid arguments for tool call '{name}'"))?,
         )),
+        "update_deck_description" => Ok(ToolCall::UpdateDeckDescription(
+            serde_json::from_str(arguments)
+                .with_context(|| format!("invalid arguments for tool call '{name}'"))?,
+        )),
         other => Err(anyhow!("unknown tool call: '{other}'")),
     }
 }
@@ -266,6 +285,23 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
                         }
                     },
                     "required": ["deck_name", "front", "tags"],
+                    "additionalProperties": false
+                },
+                "strict": true
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "update_deck_description",
+                "description": "Update the description of an existing deck. Call this when the user asks to change what a deck is about.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "deck_name": { "type": "string", "description": "Name of the existing deck to update." },
+                        "description": { "type": "string", "description": "The deck's new description." }
+                    },
+                    "required": ["deck_name", "description"],
                     "additionalProperties": false
                 },
                 "strict": true
@@ -989,12 +1025,21 @@ mod tests {
                     .expect("tool definition has a name")
             })
             .collect();
-        assert_eq!(names, ["add_deck", "add_card", "set_card_tags"]);
+        assert_eq!(
+            names,
+            [
+                "add_deck",
+                "add_card",
+                "set_card_tags",
+                "update_deck_description"
+            ]
+        );
 
-        let expected: [(&str, &[&str]); 3] = [
+        let expected: [(&str, &[&str]); 4] = [
             ("add_deck", &["name", "description"]),
             ("add_card", &["deck_name", "front", "back", "tags"]),
             ("set_card_tags", &["deck_name", "front", "tags"]),
+            ("update_deck_description", &["deck_name", "description"]),
         ];
         for (name, fields) in expected {
             let definition = definitions

@@ -47,6 +47,7 @@ use srs_db::{DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::agent::{
     AddCardArgs, AddDeckArgs, DriverEvent, PendingToolCall, PostActionChoice, ProposalChoice,
     ProposalOutcome, ProviderConfig, RigDriver, RigMessage, SetCardTagsArgs, TagValue, ToolCall,
+    UpdateDeckDescriptionArgs,
 };
 use srs_tui::chat::{
     card::{
@@ -70,6 +71,7 @@ const GUIDE_WAITING: &str = "SPACE next · 1 AGAIN · 2 HARD · 3 GOOD · 4 EASY
 const GUIDE_APPROVING: &str = "←/→ choose · Enter select · Y YES · N NO · M MODIFY";
 const GUIDE_POST_APPROVAL: &str = "←/→ choose · Enter select · C continue · S suggest another";
 const GUIDE_EDITING: &str = "Tab/↑↓ field · ←→/↑↓ deck · Enter submit · Esc back";
+const GUIDE_DECK_FORM: &str = "Tab/↑↓ field · Enter submit · Esc back";
 
 /// System-prompt segments, kept as plain text files so the wording can
 /// be read and tweaked without digging through code. `include_str!`
@@ -241,6 +243,8 @@ enum Mode {
     /// An approved action ran; the post-action prompt (continue review
     /// vs suggest another) owns focus until the user picks one.
     PostApproval,
+    /// The human deck create/edit form (from the `/` picker) owns focus.
+    DeckForm,
 }
 
 /// The UI's answer to one paused tool-call batch, sent back to the
@@ -384,8 +388,10 @@ struct App {
     /// `agent_history` because `history` is the chat-bubble history.)
     agent_history: Vec<RigMessage>,
     /// MODIFY form fields while `EditingProposal` is active; empty in
-    /// every other mode.
+    /// every mode.
     edit_fields: Vec<ModifyField>,
+    /// Human deck create/edit form while `DeckForm` is active.
+    deck_form: Option<DeckFormState>,
     /// Which edit field has keyboard focus.
     edit_focus: usize,
 }
@@ -443,7 +449,24 @@ fn form_fields_for_call(call: &ToolCall) -> Vec<(String, String)> {
             ("Front".to_string(), args.front.clone()),
             ("Tags".to_string(), format_tag_values(&args.tags)),
         ],
+        ToolCall::UpdateDeckDescription(args) => vec![
+            ("Deck".to_string(), args.deck_name.clone()),
+            ("Description".to_string(), args.description.clone()),
+        ],
     }
+}
+
+/// Validate a human-created deck name: non-empty after trimming and not
+/// an exact duplicate of an existing deck name.
+fn validate_new_deck_name(name: &str, existing: &[Deck]) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Deck name is required.".to_string());
+    }
+    if existing.iter().any(|deck| deck.name == name) {
+        return Err(format!("Deck named '{name}' already exists."));
+    }
+    Ok(())
 }
 
 /// One MODIFY form field: either free text or a select over a fixed
@@ -458,6 +481,21 @@ enum ModifyFieldKind {
 struct ModifyField {
     label: String,
     kind: ModifyFieldKind,
+}
+
+/// Whether the human deck form creates a deck or edits one's description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeckFormKind {
+    Create,
+    Edit { deck_id: Uuid },
+}
+
+/// The human deck create/edit form: text fields reused from the MODIFY
+/// machinery (Create: Name + Description; Edit: Description only).
+struct DeckFormState {
+    kind: DeckFormKind,
+    fields: Vec<ModifyField>,
+    focus: usize,
 }
 
 impl ModifyField {
@@ -517,13 +555,14 @@ fn modify_fields_for_call(call: &ToolCall, deck_names: &[String]) -> Vec<ModifyF
         ToolCall::AddDeck(_) => String::new(),
         ToolCall::AddCard(args) => args.deck_name.clone(),
         ToolCall::SetCardTags(args) => args.deck_name.clone(),
+        ToolCall::UpdateDeckDescription(args) => args.deck_name.clone(),
     };
     match call {
         ToolCall::AddDeck(_) => pairs
             .into_iter()
             .map(|(label, value)| ModifyField::text_field(&label, &value))
             .collect(),
-        ToolCall::AddCard(_) | ToolCall::SetCardTags(_) => {
+        ToolCall::AddCard(_) | ToolCall::SetCardTags(_) | ToolCall::UpdateDeckDescription(_) => {
             let mut options = deck_names.to_vec();
             if !deck_name.is_empty() && !options.contains(&deck_name) {
                 options.insert(0, deck_name.clone());
@@ -588,6 +627,19 @@ fn tool_call_from_fields(original: &ToolCall, values: &[String]) -> Result<ToolC
                 deck_name: trimmed[0].to_string(),
                 front: trimmed[1].to_string(),
                 tags: parse_tag_values(trimmed[2])?,
+            }))
+        }
+        ToolCall::UpdateDeckDescription(_) => {
+            if trimmed.len() != 2 {
+                return Err("expected 2 fields".to_string());
+            }
+            if trimmed[0].is_empty() {
+                return Err("all fields are required".to_string());
+            }
+            // Description may legitimately be empty (clears it).
+            Ok(ToolCall::UpdateDeckDescription(UpdateDeckDescriptionArgs {
+                deck_name: trimmed[0].to_string(),
+                description: trimmed[1].to_string(),
             }))
         }
     }
@@ -731,6 +783,7 @@ impl App {
             awaiting: None,
             agent_history: Vec::new(),
             edit_fields: Vec::new(),
+            deck_form: None,
             edit_focus: 0,
         };
         app.refresh_decks();
@@ -1297,6 +1350,17 @@ impl App {
         };
         match self.execute_proposal(&call) {
             Ok(summary) => {
+                if let ToolCall::UpdateDeckDescription(args) = &call {
+                    let is_active = self
+                        .active_deck
+                        .as_ref()
+                        .is_some_and(|active| active.name == args.deck_name);
+                    if is_active {
+                        if let Some(active) = self.active_deck.as_mut() {
+                            active.description.clone_from(&args.description);
+                        }
+                    }
+                }
                 let outcome = if modified {
                     ProposalOutcome::Modified {
                         summary: summary.clone(),
@@ -1359,7 +1423,9 @@ impl App {
             Some((summary, call)) => {
                 let suggest_label = match &call {
                     ToolCall::AddCard(_) | ToolCall::SetCardTags(_) => "SUGGEST ANOTHER CARD",
-                    ToolCall::AddDeck(_) => "SUGGEST ANOTHER ACTION",
+                    ToolCall::AddDeck(_) | ToolCall::UpdateDeckDescription(_) => {
+                        "SUGGEST ANOTHER ACTION"
+                    }
                 };
                 self.history.push_continue_prompt(summary, suggest_label);
                 self.awaiting = Some(awaiting);
@@ -1469,11 +1535,21 @@ impl App {
         }
         if self.dialog_open {
             match key.code {
-                KeyCode::Enter => self.pick_deck(),
+                KeyCode::Enter => {
+                    if self.deck_selected >= self.decks.len() {
+                        self.open_create_deck_form();
+                    } else {
+                        self.pick_deck();
+                    }
+                }
+                KeyCode::Char('e') => {
+                    if let Some(deck) = self.decks.get(self.deck_selected).cloned() {
+                        self.open_edit_deck_form(&deck);
+                    }
+                }
                 KeyCode::Up => self.deck_selected = self.deck_selected.saturating_sub(1),
                 KeyCode::Down => {
-                    self.deck_selected =
-                        (self.deck_selected + 1).min(self.decks.len().saturating_sub(1));
+                    self.deck_selected = (self.deck_selected + 1).min(self.decks.len());
                 }
                 KeyCode::Esc => {
                     self.dialog_open = false;
@@ -1491,6 +1567,7 @@ impl App {
             Mode::Approving => self.handle_approving_key(key),
             Mode::EditingProposal => self.handle_editing_key(key),
             Mode::PostApproval => self.handle_post_approval_key(key),
+            Mode::DeckForm => self.handle_deck_form_key(key),
         }
         false
     }
@@ -1653,6 +1730,180 @@ impl App {
         }
     }
 
+    /// Open the human New-deck form (Name + Description) from the picker.
+    fn open_create_deck_form(&mut self) {
+        self.dialog_open = false;
+        self.deck_form = Some(DeckFormState {
+            kind: DeckFormKind::Create,
+            fields: vec![
+                ModifyField::text_field("Name", ""),
+                ModifyField::text_field("Description", ""),
+            ],
+            focus: 0,
+        });
+        self.mode = Mode::DeckForm;
+    }
+
+    /// Open the human edit-description form for one deck from the picker.
+    fn open_edit_deck_form(&mut self, deck: &Deck) {
+        self.dialog_open = false;
+        self.deck_form = Some(DeckFormState {
+            kind: DeckFormKind::Edit { deck_id: deck.id },
+            fields: vec![ModifyField::text_field("Description", &deck.description)],
+            focus: 0,
+        });
+        self.mode = Mode::DeckForm;
+    }
+
+    /// Keys in the human deck form: text editing plus
+    /// Tab/Shift-Tab/Up/Down focus movement; Enter submits, Esc returns
+    /// to the picker with the selection preserved.
+    fn handle_deck_form_key(&mut self, key: event::KeyEvent) {
+        if self.handle_scroll_key(key) {
+            return;
+        }
+        let Some(form) = self.deck_form.as_mut() else {
+            self.mode = Mode::Ask;
+            return;
+        };
+        let field_count = form.fields.len();
+        match key.code {
+            KeyCode::Esc => {
+                self.deck_form = None;
+                self.mode = Mode::Ask;
+                self.dialog_open = true;
+            }
+            KeyCode::Enter => self.submit_deck_form(),
+            KeyCode::Tab => {
+                if field_count > 0 {
+                    form.focus = (form.focus + 1) % field_count;
+                }
+            }
+            KeyCode::BackTab => {
+                if field_count > 0 {
+                    form.focus = (form.focus + field_count - 1) % field_count;
+                }
+            }
+            KeyCode::Down => {
+                if field_count > 0 {
+                    form.focus = (form.focus + 1) % field_count;
+                }
+            }
+            KeyCode::Up => {
+                if field_count > 0 {
+                    form.focus = (form.focus + field_count - 1) % field_count;
+                }
+            }
+            _ => {
+                if let Some(field) = form.fields.get_mut(form.focus) {
+                    if let ModifyFieldKind::Text(input) = &mut field.kind {
+                        input.handle_key(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Submit the human deck form. Create validates the name (via
+    /// [`validate_new_deck_name`]), creates the deck, makes it active,
+    /// queues its context note, and enters it. Edit writes the new
+    /// description, syncs the active deck when edited, queues the
+    /// update note when active, and returns to the picker.
+    fn submit_deck_form(&mut self) {
+        let Some(form) = self.deck_form.as_ref() else {
+            return;
+        };
+        let kind = form.kind;
+        let values = field_values(&form.fields);
+        match kind {
+            DeckFormKind::Create => {
+                let name = values[0].trim().to_string();
+                let description = values[1].trim().to_string();
+                if let Err(message) = validate_new_deck_name(&name, &self.decks) {
+                    self.history.push_info_message(message);
+                    if let Some(form) = self.deck_form.as_mut() {
+                        form.focus = 0;
+                    }
+                    return;
+                }
+                let created = self
+                    .handle
+                    .block_on(self.db.create_deck(&name, Some(&description)));
+                let deck_id = match created {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.history.push_info_message(format!(
+                            "Could not create deck: {}",
+                            truncate_error(&err)
+                        ));
+                        return;
+                    }
+                };
+                self.refresh_decks();
+                let deck = self
+                    .decks
+                    .iter()
+                    .find(|deck| deck.id == deck_id)
+                    .cloned()
+                    .unwrap_or(Deck {
+                        id: deck_id,
+                        name: name.clone(),
+                        description: description.clone(),
+                    });
+                self.deck_id = deck.id;
+                self.active_deck = Some(deck.clone());
+                self.agent_history.push(RigMessage::system(format!(
+                    "Active deck changed to {} ({}). Cards in this deck:\n{}",
+                    deck.name,
+                    deck.description,
+                    cards_section(&[])
+                )));
+                self.deck_form = None;
+                if !self.push_next_card() {
+                    self.mode = Mode::Waiting;
+                }
+            }
+            DeckFormKind::Edit { deck_id } => {
+                let description = values[0].trim().to_string();
+                let deck_name = self
+                    .decks
+                    .iter()
+                    .find(|deck| deck.id == deck_id)
+                    .map(|deck| deck.name.clone())
+                    .unwrap_or_default();
+                if let Err(err) = self
+                    .handle
+                    .block_on(self.db.update_deck_description(deck_id, &description))
+                {
+                    self.history.push_info_message(format!(
+                        "Could not update deck: {}",
+                        truncate_error(&err)
+                    ));
+                    return;
+                }
+                self.refresh_decks();
+                let is_active = self
+                    .active_deck
+                    .as_ref()
+                    .is_some_and(|active| active.id == deck_id);
+                if is_active {
+                    if let Some(active) = self.active_deck.as_mut() {
+                        active.description.clone_from(&description);
+                    }
+                    self.agent_history.push(RigMessage::system(format!(
+                        "Deck '{deck_name}' description updated: {description}"
+                    )));
+                }
+                if let Some(position) = self.decks.iter().position(|deck| deck.id == deck_id) {
+                    self.deck_selected = position;
+                }
+                self.deck_form = None;
+                self.mode = Mode::Ask;
+                self.dialog_open = true;
+            }
+        }
+    }
+
     /// Editing a proposal's arguments: Esc returns to the dialogue (the
     /// selection stays `Modify`), Enter parses and runs the edit.
     /// Tab/Shift-Tab (and Up/Down on a text field) move field focus;
@@ -1791,6 +2042,41 @@ impl App {
                 }
                 self.render_guide_bar(frame, guide_area);
             }
+            Mode::DeckForm => {
+                let field_count = self
+                    .deck_form
+                    .as_ref()
+                    .map(|form| form.fields.len())
+                    .unwrap_or(0)
+                    .max(1) as u16;
+                let [history_area, form_area, guide_area] = Layout::vertical([
+                    Constraint::Min(0),
+                    Constraint::Length(3 * field_count),
+                    Constraint::Length(3),
+                ])
+                .areas(frame.area());
+                self.history.render(frame, history_area);
+                if let Some(form) = self.deck_form.as_ref() {
+                    for (index, field) in form.fields.iter().enumerate() {
+                        let slot = Rect::new(
+                            form_area.x,
+                            form_area.y + 3 * index as u16,
+                            form_area.width,
+                            3,
+                        );
+                        let focused = index == form.focus;
+                        let title = if focused {
+                            format!("▸ {}", field.label)
+                        } else {
+                            field.label.clone()
+                        };
+                        if let ModifyFieldKind::Text(input) = &field.kind {
+                            input.render_titled_focused(frame, slot, &title, focused);
+                        }
+                    }
+                }
+                self.render_guide_bar(frame, guide_area);
+            }
         }
         if self.dialog_open {
             self.render_deck_dialog(frame);
@@ -1818,6 +2104,13 @@ impl App {
             Mode::Approving => (GUIDE_APPROVING, "Tool approval"),
             Mode::PostApproval => (GUIDE_POST_APPROVAL, "Next step"),
             Mode::EditingProposal => (GUIDE_EDITING, "Modify action"),
+            Mode::DeckForm => {
+                let title = match self.deck_form.as_ref().map(|form| form.kind) {
+                    Some(DeckFormKind::Create) => "New deck",
+                    _ => "Edit deck description",
+                };
+                (GUIDE_DECK_FORM, title)
+            }
             _ => (GUIDE_REVIEW, "Review"),
         };
         let bar = Paragraph::new(text)
@@ -1827,9 +2120,10 @@ impl App {
     }
 
     fn render_deck_dialog(&self, frame: &mut Frame) {
-        let popup = centered_popup(frame.area(), 30, 5);
+        let height = ((self.decks.len() + 3) as u16).clamp(5, 20);
+        let popup = centered_popup(frame.area(), 30, height);
         frame.render_widget(Clear, popup);
-        let items: Vec<ListItem> = self
+        let mut items: Vec<ListItem> = self
             .decks
             .iter()
             .map(|deck| {
@@ -1844,12 +2138,13 @@ impl App {
                 }
             })
             .collect();
+        items.push(ListItem::new("New deck…"));
         let list = List::new(items)
             .highlight_style(Style::new().bg(Color::Blue).fg(Color::White))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Decks (/ to open)"),
+                    .title("Decks (/ · e edit)"),
             );
         let mut state = ratatui::widgets::ListState::default();
         state.select(Some(self.deck_selected));
@@ -2008,6 +2303,15 @@ async fn execute_tool_call(db: &DbSession, call: &ToolCall) -> Result<String> {
                 db.set_card_tags(card.id, key, &values).await?;
             }
             Ok(format!("Tags updated on '{}'", args.front))
+        }
+        ToolCall::UpdateDeckDescription(args) => {
+            let decks = db.list_decks().await?;
+            let Some(deck) = decks.iter().find(|deck| deck.name == args.deck_name) else {
+                return Err(anyhow!("Deck '{}' not found", args.deck_name));
+            };
+            db.update_deck_description(deck.id, &args.description)
+                .await?;
+            Ok(format!("Description updated on '{}'", args.deck_name))
         }
     }
 }
@@ -2530,7 +2834,40 @@ mod tests {
                 .len(),
             2
         );
+
+        // UpdateDeckDescription: Deck + Description, empty description ok.
+        let update_call = ToolCall::UpdateDeckDescription(UpdateDeckDescriptionArgs {
+            deck_name: "tamil-vocab".to_string(),
+            description: String::new(),
+        });
+        let fields = form_fields_for_call(&update_call);
+        assert_eq!(fields[0].0, "Deck");
+        assert_eq!(fields[1].0, "Description");
+        assert_eq!(
+            tool_call_from_fields(
+                &update_call,
+                &fields.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()
+            ),
+            Ok(update_call.clone())
+        );
+        assert!(tool_call_from_fields(&update_call, &["  ".into(), "anything".into()]).is_err());
         assert!(tool_call_from_fields(&deck_call, &["Fruits".into()]).is_err());
+    }
+
+    #[test]
+    fn validate_new_deck_name_rejects_empty_and_duplicate() {
+        let existing = vec![Deck {
+            id: Uuid::nil(),
+            name: "tamil-vocab".to_string(),
+            description: String::new(),
+        }];
+        assert!(validate_new_deck_name("  ", &existing).is_err());
+        assert_eq!(
+            validate_new_deck_name("tamil-vocab", &existing),
+            Err("Deck named 'tamil-vocab' already exists.".to_string())
+        );
+        assert!(validate_new_deck_name("spanish-basics", &existing).is_ok());
+        assert!(validate_new_deck_name(" tamil-vocab ", &existing).is_err());
     }
 
     #[test]

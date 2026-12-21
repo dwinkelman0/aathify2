@@ -145,6 +145,7 @@ async fn run_add_deck_case(config: &ProviderConfig) -> Result<bool, String> {
         ToolCall::AddDeck(_) => CANNED_DECK_RESULT.to_string(),
         ToolCall::AddCard(_) => String::from("Card added (prototype)"),
         ToolCall::SetCardTags(_) => String::from("Tags updated (prototype)"),
+        ToolCall::UpdateDeckDescription(_) => String::from("Description updated (prototype)"),
     })
     .await?;
     println!("add-deck final text: {text}");
@@ -188,6 +189,7 @@ async fn run_no_tool_case(config: &ProviderConfig) -> Result<bool, String> {
         ToolCall::AddDeck(_) => CANNED_DECK_RESULT.to_string(),
         ToolCall::AddCard(_) => String::from("Card added (prototype)"),
         ToolCall::SetCardTags(_) => String::from("Tags updated (prototype)"),
+        ToolCall::UpdateDeckDescription(_) => String::from("Description updated (prototype)"),
     })
     .await?;
     println!("no-tool text: {text}");
