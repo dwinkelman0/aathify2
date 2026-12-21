@@ -373,3 +373,88 @@ async fn card_tags_set_clear_and_add_idempotent() {
 
     db.delete_deck(deck).await.expect("cleanup delete_deck");
 }
+
+/// Filtered study queue: OR within a tag key, AND across keys, empty
+/// filter / empty deck list unrestricted; filtered status counts only
+/// matching due cards.
+#[tokio::test]
+#[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
+async fn filtered_next_due_and_status_honour_tag_filter() {
+    let Some(db) = connect().await else { return };
+
+    let deck = db
+        .create_deck(&format!("filtered {}", Uuid::new_v4()), Some("live"))
+        .await
+        .expect("create_deck");
+    // Created in due order (due_at = statement time): noun+informal
+    // earliest, verb+informal next, noun+formal latest.
+    let noun_informal = db
+        .create_card(deck, "noun-informal", "x")
+        .await
+        .expect("create noun-informal");
+    let verb_informal = db
+        .create_card(deck, "verb-informal", "x")
+        .await
+        .expect("create verb-informal");
+    let noun_formal = db
+        .create_card(deck, "noun-formal", "x")
+        .await
+        .expect("create noun-formal");
+    for (card, pos, usage) in [
+        (noun_informal, "noun", "informal"),
+        (verb_informal, "verb", "informal"),
+        (noun_formal, "noun", "formal"),
+    ] {
+        db.set_card_tags(card, "part_of_speech", &[pos.to_string()])
+            .await
+            .expect("set pos");
+        db.set_card_tags(card, "usage", &[usage.to_string()])
+            .await
+            .expect("set usage");
+    }
+
+    let next = |filter: serde_json::Value| {
+        let db = &db;
+        async move {
+            db.next_due_card_filtered(&[deck], &filter)
+                .await
+                .expect("next_due_card_filtered")
+                .expect("a card is due")
+                .id
+        }
+    };
+
+    // OR within a key: either noun card matches; earliest wins.
+    assert_eq!(
+        next(json!({ "part_of_speech": ["noun"] })).await,
+        noun_informal
+    );
+    // AND across keys: only the formal noun card matches both.
+    assert_eq!(
+        next(json!({ "part_of_speech": ["noun"], "usage": ["formal"] })).await,
+        noun_formal
+    );
+    assert_eq!(
+        next(json!({ "part_of_speech": ["verb"] })).await,
+        verb_informal
+    );
+    // Empty filter and empty deck list are unrestricted.
+    assert_eq!(next(json!({})).await, noun_informal);
+    let any_deck = db
+        .next_due_card_filtered(&[], &json!({ "usage": ["formal"] }))
+        .await
+        .expect("next any deck")
+        .expect("formal card due");
+    assert_eq!(any_deck.id, noun_formal);
+
+    let status = db
+        .deck_review_status_filtered(&[deck], &json!({ "part_of_speech": ["noun"] }), "default")
+        .await
+        .expect("deck_review_status_filtered");
+    assert_eq!(
+        status.immediate_count, 2,
+        "only the two noun cards: {status:?}"
+    );
+
+    db.delete_deck(deck).await.expect("cleanup delete_deck");
+}

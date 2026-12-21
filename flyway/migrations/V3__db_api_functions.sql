@@ -107,6 +107,44 @@ $$ LANGUAGE SQL;
 
 -- The card in one deck with the oldest due_at that is due now.
 -- Returns zero rows when no card in the deck is due.
+-- Study-filter membership for one card: OR within a tag group, AND
+-- across groups (jsonb object key -> value-name array); an empty deck
+-- list means all decks and an empty jsonb means no tag restriction.
+-- plpgsql (not sql) deliberately: this file applies before V6 adds
+-- tags.key_name, and sql bodies are validated at creation while
+-- plpgsql references resolve at runtime.
+CREATE OR REPLACE FUNCTION card_in_study_filter(
+  p_card_id    UUID,
+  p_deck_ids   UUID[],
+  p_tag_filter JSONB
+) RETURNS BOOLEAN AS $$
+BEGIN
+  RETURN (
+    SELECT
+      (
+        p_deck_ids IS NULL
+        OR cardinality(p_deck_ids) = 0
+        OR EXISTS (
+          SELECT 1 FROM cards AS c0
+          WHERE c0.id = p_card_id AND c0.deck_id = ANY (p_deck_ids)
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM jsonb_each(COALESCE(p_tag_filter, '{}'::jsonb)) AS grp(tag_key, tag_values)
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM card_tags AS ct
+          JOIN tags AS t ON t.id = ct.tag_id
+          WHERE ct.card_id = p_card_id
+            AND t.key_name = grp.tag_key
+            AND t.name IN (SELECT jsonb_array_elements_text(grp.tag_values))
+        )
+      )
+  );
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION next_due_card(p_deck_id UUID)
 RETURNS TABLE (
   id            UUID,

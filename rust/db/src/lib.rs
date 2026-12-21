@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, Row};
 use uuid::Uuid;
 
 /// One row of `cards` as needed by callers/tests.
@@ -117,6 +117,20 @@ pub struct DeckReviewStatus {
     pub due_within_window_count: i64,
     pub recently_reviewed_count: i64,
     pub next_due_at: Option<DateTime<Utc>>,
+}
+
+/// Map one `next_due_card`(-filtered) result row to a [`DueCard`].
+fn map_due_card(row: &Row) -> DueCard {
+    DueCard {
+        id: row.get(0),
+        deck_id: row.get(1),
+        front: row.get(2),
+        back: row.get(3),
+        due_at: row.get(4),
+        state: row.get(5),
+        interval_days: row.get(6),
+        ease_factor: row.get(7),
+    }
 }
 
 /// Thin wrapper around a `tokio-postgres` client.
@@ -313,16 +327,25 @@ impl DbSession {
             .client
             .query_opt("SELECT * FROM next_due_card($1)", &[&deck_id])
             .await?;
-        Ok(row.map(|row| DueCard {
-            id: row.get(0),
-            deck_id: row.get(1),
-            front: row.get(2),
-            back: row.get(3),
-            due_at: row.get(4),
-            state: row.get(5),
-            interval_days: row.get(6),
-            ease_factor: row.get(7),
-        }))
+        Ok(row.map(|row| map_due_card(&row)))
+    }
+
+    /// Next due card matching a study filter: empty `deck_ids` means all
+    /// decks; `tag_filter` maps tag keys to accepted values (OR within a
+    /// key, AND across keys; `{}` means no tag restriction).
+    pub async fn next_due_card_filtered(
+        &self,
+        deck_ids: &[Uuid],
+        tag_filter: &JsonValue,
+    ) -> Result<Option<DueCard>> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT * FROM next_due_card_filtered($1, $2)",
+                &[&deck_ids, &tag_filter],
+            )
+            .await?;
+        Ok(row.map(|row| map_due_card(&row)))
     }
 
     /// List all decks ordered by name.
@@ -475,6 +498,30 @@ impl DbSession {
             )
             .await?;
         Ok(())
+    }
+
+    /// Like [`deck_review_status`](Self::deck_review_status) but counting
+    /// only cards matching the study filter (see
+    /// [`next_due_card_filtered`](Self::next_due_card_filtered)).
+    pub async fn deck_review_status_filtered(
+        &self,
+        deck_ids: &[Uuid],
+        tag_filter: &JsonValue,
+        profile: &str,
+    ) -> Result<DeckReviewStatus> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT * FROM deck_review_status_filtered($1, $2, $3)",
+                &[&deck_ids, &tag_filter, &profile],
+            )
+            .await?;
+        Ok(DeckReviewStatus {
+            immediate_count: row.get(0),
+            due_within_window_count: row.get(1),
+            recently_reviewed_count: row.get(2),
+            next_due_at: row.get(3),
+        })
     }
 
     pub async fn deck_review_status(

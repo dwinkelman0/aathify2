@@ -141,6 +141,33 @@ CREATE FUNCTION deck_review_status(
    GROUP BY pr.name;
 $$ LANGUAGE SQL;
 
+CREATE OR REPLACE FUNCTION deck_review_status_filtered(
+  p_deck_ids     UUID[],
+  p_tag_filter   JSONB,
+  p_profile_name TEXT
+) RETURNS TABLE (
+  immediate_count         BIGINT,
+  due_within_window_count BIGINT,
+  recently_reviewed_count BIGINT,
+  next_due_at             TIMESTAMPTZ
+) AS $$
+  SELECT COUNT(*) FILTER (WHERE c.due_at <= NOW()),
+         COUNT(*) FILTER (
+           WHERE c.due_at > NOW()
+             AND c.due_at <= NOW() + pr.status_window_hours * interval '1 hour'
+         ),
+         COUNT(*) FILTER (
+           WHERE c.last_reviewed_at > NOW() - pr.status_window_hours * interval '1 hour'
+             AND c.due_at > NOW() + pr.status_window_hours * interval '1 hour'
+         ),
+         MIN(c.due_at) FILTER (WHERE c.due_at > NOW())
+    FROM review_profiles pr
+    LEFT JOIN cards c
+      ON card_in_study_filter(c.id, p_deck_ids, p_tag_filter)
+   WHERE pr.name = p_profile_name
+   GROUP BY pr.name;
+$$ LANGUAGE SQL;
+
 CREATE FUNCTION plan_review(
   p_card_id      UUID,
   p_rating       SMALLINT,

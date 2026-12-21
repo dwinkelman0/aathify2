@@ -42,7 +42,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     Frame, Terminal,
 };
-use serde_json::json;
+use serde_json::{json, Map, Value as JsonValue};
 use srs_db::{DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::agent::{
     AddCardArgs, AddDeckArgs, DriverEvent, PendingToolCall, PostActionChoice, ProposalChoice,
@@ -365,8 +365,10 @@ struct App {
     /// `apply_review_push` stays idempotent on it.
     pending_review_id: Uuid,
     decks: Vec<Deck>,
-    deck_selected: usize,
-    dialog_open: bool,
+    /// The `/` study checklist while open.
+    dialog: Option<StudyDialog>,
+    /// Active study filter for the due queue and status counts.
+    study_filter: StudyFilter,
     /// Deck review-status counts for the status line, refreshed after every
     /// card push, grade, and deck change. `None` until the first successful
     /// refresh; a database that goes down keeps the last counts on screen.
@@ -496,6 +498,100 @@ struct DeckFormState {
     kind: DeckFormKind,
     fields: Vec<ModifyField>,
     focus: usize,
+}
+
+/// The active study filter: deck ids (empty = all decks) plus a tag
+/// filter object mapping tag keys to accepted values (OR within a key,
+/// AND across keys; `{}` = no tag restriction).
+#[derive(Clone, Debug, PartialEq)]
+struct StudyFilter {
+    deck_ids: Vec<Uuid>,
+    tag_filter: JsonValue,
+}
+
+impl Default for StudyFilter {
+    fn default() -> Self {
+        Self {
+            deck_ids: Vec::new(),
+            tag_filter: json!({}),
+        }
+    }
+}
+
+/// One tag-key column of the study checklist dialog.
+struct TagAxisState {
+    key: String,
+    values: Vec<String>,
+    selected: Vec<bool>,
+}
+
+/// The `/` study-mode checklist: a Decks column plus one column per tag
+/// axis with at least one value. `column`/`cursor` are the focus.
+struct StudyDialog {
+    decks: Vec<Deck>,
+    deck_selected: Vec<bool>,
+    axes: Vec<TagAxisState>,
+    column: usize,
+    cursor: usize,
+}
+
+/// Row count of one checklist column (Decks includes the trailing
+/// "New deck…" row, so it is deck count + 1).
+fn dialog_rows(dialog: &StudyDialog, column: usize) -> usize {
+    if column == 0 {
+        dialog.decks.len() + 1
+    } else {
+        dialog.axes[column - 1].values.len()
+    }
+}
+
+/// Build the SQL tag-filter object from checklist axes: groups with no
+/// selected values are omitted; nothing selected yields `{}`.
+fn build_tag_filter(axes: &[TagAxisState]) -> JsonValue {
+    let mut filter = Map::new();
+    for axis in axes {
+        let values: Vec<JsonValue> = axis
+            .values
+            .iter()
+            .zip(&axis.selected)
+            .filter(|(_, selected)| **selected)
+            .map(|(value, _)| json!(value.clone()))
+            .collect();
+        if !values.is_empty() {
+            filter.insert(axis.key.clone(), JsonValue::Array(values));
+        }
+    }
+    JsonValue::Object(filter)
+}
+
+/// Deck ids checked in the checklist, in deck order.
+fn selected_deck_ids(decks: &[Deck], selected: &[bool]) -> Vec<Uuid> {
+    decks
+        .iter()
+        .zip(selected)
+        .filter(|(_, is_selected)| **is_selected)
+        .map(|(deck, _)| deck.id)
+        .collect()
+}
+
+/// Human summary of selected tag values for the session-context note,
+/// or `"none"` when nothing is selected.
+fn tag_filter_summary(axes: &[TagAxisState]) -> String {
+    let pairs: Vec<String> = axes
+        .iter()
+        .flat_map(|axis| {
+            axis.values
+                .iter()
+                .zip(&axis.selected)
+                .filter(|(_, selected)| **selected)
+                .map(move |(value, _)| format!("{}={value}", axis.key))
+        })
+        .collect();
+    if pairs.is_empty() {
+        "none".to_string()
+    } else {
+        pairs.join(", ")
+    }
 }
 
 impl ModifyField {
@@ -774,8 +870,8 @@ impl App {
             card_shown_at: Instant::now(),
             pending_review_id: Uuid::nil(),
             decks: Vec::new(),
-            deck_selected: 0,
-            dialog_open: false,
+            dialog: None,
+            study_filter: StudyFilter::default(),
             status: None,
             timing: ReviewTiming::default(),
             agent_stream: None,
@@ -796,6 +892,9 @@ impl App {
                 .unwrap_or_default();
             let context = build_session_context(&app.decks, &active, &cards);
             app.agent_history.push(RigMessage::system(context));
+        }
+        if let Some(active) = app.active_deck.clone() {
+            app.study_filter.deck_ids = vec![active.id];
         }
         app.push_next_card();
         app
@@ -864,10 +963,13 @@ impl App {
         if self.db_down {
             return false;
         }
-        let deck_id = self.deck_id;
-        let card = match self
-            .db_with_retry(|db| Box::pin(async move { db.next_due_card(deck_id).await }))
-        {
+        let deck_ids = self.study_filter.deck_ids.clone();
+        let tag_filter = self.study_filter.tag_filter.clone();
+        let card = match self.db_with_retry(|db| {
+            let deck_ids = deck_ids.clone();
+            let tag_filter = tag_filter.clone();
+            Box::pin(async move { db.next_due_card_filtered(&deck_ids, &tag_filter).await })
+        }) {
             DbOutcome::Success(card) => card,
             DbOutcome::Down => return false,
             DbOutcome::Failed(err) => {
@@ -909,11 +1011,17 @@ impl App {
         if self.db_down {
             return;
         }
-        let deck_id = self.deck_id;
+        let deck_ids = self.study_filter.deck_ids.clone();
+        let tag_filter = self.study_filter.tag_filter.clone();
         let profile = self.timing.profile.clone();
         match self.db_with_retry(|db| {
+            let deck_ids = deck_ids.clone();
+            let tag_filter = tag_filter.clone();
             let profile = profile.clone();
-            Box::pin(async move { db.deck_review_status(deck_id, &profile).await })
+            Box::pin(async move {
+                db.deck_review_status_filtered(&deck_ids, &tag_filter, &profile)
+                    .await
+            })
         }) {
             DbOutcome::Success(status) => self.status = Some(status),
             DbOutcome::Down => {}
@@ -1015,55 +1123,126 @@ impl App {
         self.start_next_pending();
     }
 
-    /// Open the deck picker with the deck list loaded from the database.
-    fn open_deck_dialog(&mut self) {
+    /// Open the study checklist: decks (active/current filter checked)
+    /// plus one column per tag key that has at least one value, all
+    /// values unchecked. Tag axes and values come from the database.
+    fn open_study_dialog(&mut self) {
         if self.db_down {
-            // Database already latched down: skip the query rather than
-            // posting another error bubble.
+            // Database already latched down: skip the queries rather
+            // than posting another error bubble.
             return;
         }
-        match self.handle.block_on(self.db.list_decks()) {
-            Ok(decks) => {
-                self.deck_selected = decks
-                    .iter()
-                    .position(|deck| deck.id == self.deck_id)
-                    .unwrap_or(0);
-                self.decks = decks;
-                self.dialog_open = true;
-            }
+        let decks = match self.handle.block_on(self.db.list_decks()) {
+            Ok(decks) => decks,
             Err(err) => {
                 self.history
                     .push_info_message(format!("Could not list decks: {err:#}"));
+                return;
             }
-        }
+        };
+        let keys = self
+            .handle
+            .block_on(self.db.list_tag_keys())
+            .unwrap_or_default();
+        let tags = self
+            .handle
+            .block_on(self.db.list_tags())
+            .unwrap_or_default();
+        let axes: Vec<TagAxisState> = keys
+            .iter()
+            .filter_map(|key| {
+                let values: Vec<String> = tags
+                    .iter()
+                    .filter(|tag| tag.key_name == key.name)
+                    .map(|tag| tag.name.clone())
+                    .collect();
+                if values.is_empty() {
+                    // Keys without values get no column (nothing to toggle).
+                    None
+                } else {
+                    let selected = vec![false; values.len()];
+                    Some(TagAxisState {
+                        key: key.name.clone(),
+                        values,
+                        selected,
+                    })
+                }
+            })
+            .collect();
+        let deck_selected = decks
+            .iter()
+            .map(|deck| {
+                !self.study_filter.deck_ids.is_empty()
+                    && self.study_filter.deck_ids.contains(&deck.id)
+            })
+            .collect();
+        self.decks.clone_from(&decks);
+        self.dialog = Some(StudyDialog {
+            decks,
+            deck_selected,
+            axes,
+            column: 0,
+            cursor: 0,
+        });
     }
 
-    /// Enter the picked deck: adopt its id, then show its next card — or,
-    /// for a completed deck, land in Waiting with no current card, where
-    /// Space retries and grades/help no-op.
-    fn pick_deck(&mut self) {
-        self.dialog_open = false;
-        let Some(deck) = self.decks.get(self.deck_selected) else {
+    /// Start studying with the checklist selection: adopt the filter,
+    /// sync the active deck + context note, then draw the next card.
+    /// Exactly one deck selected makes it active (with the pick-style
+    /// context note); zero (all decks) or several leaves no active deck
+    /// and queues a filter note instead.
+    fn start_study(&mut self) {
+        let Some(dialog) = self.dialog.take() else {
             return;
         };
-        self.deck_id = deck.id;
-        self.active_deck = Some(deck.clone());
-        // Queue the switched deck's context (name, description, cards)
-        // for the next request, so the model always knows the active
-        // deck's contents without ids or timestamps.
-        let note = match self.handle.block_on(self.db.list_cards_in_deck(deck.id)) {
-            Ok(cards) => format!(
-                "Active deck changed to {} ({}). Cards in this deck:\n{}",
-                deck.name,
-                deck.description,
-                cards_section(&cards)
-            ),
-            Err(_) => format!(
-                "Active deck changed to {} ({}).",
-                deck.name, deck.description
-            ),
+        let filter = StudyFilter {
+            deck_ids: selected_deck_ids(&dialog.decks, &dialog.deck_selected),
+            tag_filter: build_tag_filter(&dialog.axes),
         };
-        self.agent_history.push(RigMessage::system(note));
+        self.study_filter = filter;
+        let selected_decks: Vec<Deck> = dialog
+            .decks
+            .iter()
+            .zip(&dialog.deck_selected)
+            .filter(|(_, selected)| **selected)
+            .map(|(deck, _)| deck.clone())
+            .collect();
+        if selected_decks.len() == 1 {
+            let deck = &selected_decks[0];
+            self.deck_id = deck.id;
+            self.active_deck = Some(deck.clone());
+            // Queue the switched deck's context (name, description, cards)
+            // for the next request, so the model always knows the active
+            // deck's contents without ids or timestamps.
+            let note = match self.handle.block_on(self.db.list_cards_in_deck(deck.id)) {
+                Ok(cards) => format!(
+                    "Active deck changed to {} ({}). Cards in this deck:\n{}",
+                    deck.name,
+                    deck.description,
+                    cards_section(&cards)
+                ),
+                Err(_) => format!(
+                    "Active deck changed to {} ({}).",
+                    deck.name, deck.description
+                ),
+            };
+            self.agent_history.push(RigMessage::system(note));
+        } else {
+            self.active_deck = None;
+            let deck_names = if selected_decks.is_empty() {
+                "all".to_string()
+            } else {
+                selected_decks
+                    .iter()
+                    .map(|deck| deck.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            self.agent_history.push(RigMessage::system(format!(
+                "Study session filter: decks {deck_names}; tags {}. Cards will be drawn only from matching cards.",
+                tag_filter_summary(&dialog.axes)
+            )));
+        }
         if !self.push_next_card() {
             self.mode = Mode::Waiting;
         }
@@ -1533,29 +1712,86 @@ impl App {
         {
             return true;
         }
-        if self.dialog_open {
-            match key.code {
-                KeyCode::Enter => {
-                    if self.deck_selected >= self.decks.len() {
-                        self.open_create_deck_form();
-                    } else {
-                        self.pick_deck();
+        if self.dialog.is_some() {
+            enum DialogAction {
+                None,
+                StartStudy,
+                CreateDeck,
+                EditDeck(Deck),
+                Close,
+            }
+            let action = {
+                let dialog = self.dialog.as_mut().expect("dialog checked open");
+                let columns = 1 + dialog.axes.len();
+                let clamp_cursor = |dialog: &mut StudyDialog| {
+                    let max = dialog_rows(dialog, dialog.column).saturating_sub(1);
+                    dialog.cursor = dialog.cursor.min(max);
+                };
+                match key.code {
+                    KeyCode::Up => {
+                        dialog.cursor = dialog.cursor.saturating_sub(1);
+                        DialogAction::None
                     }
-                }
-                KeyCode::Char('e') => {
-                    if let Some(deck) = self.decks.get(self.deck_selected).cloned() {
-                        self.open_edit_deck_form(&deck);
+                    KeyCode::Down => {
+                        let max = dialog_rows(dialog, dialog.column).saturating_sub(1);
+                        dialog.cursor = (dialog.cursor + 1).min(max);
+                        DialogAction::None
                     }
+                    KeyCode::Left => {
+                        dialog.column = dialog.column.saturating_sub(1);
+                        clamp_cursor(dialog);
+                        DialogAction::None
+                    }
+                    KeyCode::Right | KeyCode::Tab => {
+                        dialog.column = (dialog.column + 1) % columns;
+                        clamp_cursor(dialog);
+                        DialogAction::None
+                    }
+                    KeyCode::BackTab => {
+                        dialog.column = (dialog.column + columns - 1) % columns;
+                        clamp_cursor(dialog);
+                        DialogAction::None
+                    }
+                    KeyCode::Char(' ') => {
+                        if dialog.column == 0 {
+                            if dialog.cursor < dialog.decks.len() {
+                                dialog.deck_selected[dialog.cursor] =
+                                    !dialog.deck_selected[dialog.cursor];
+                            }
+                        } else if let Some(axis) = dialog.axes.get_mut(dialog.column - 1) {
+                            if dialog.cursor < axis.selected.len() {
+                                axis.selected[dialog.cursor] = !axis.selected[dialog.cursor];
+                            }
+                        }
+                        DialogAction::None
+                    }
+                    KeyCode::Enter => {
+                        if dialog.column == 0 && dialog.cursor >= dialog.decks.len() {
+                            DialogAction::CreateDeck
+                        } else {
+                            DialogAction::StartStudy
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        if dialog.column == 0 && dialog.cursor < dialog.decks.len() {
+                            DialogAction::EditDeck(dialog.decks[dialog.cursor].clone())
+                        } else {
+                            DialogAction::None
+                        }
+                    }
+                    KeyCode::Esc => DialogAction::Close,
+                    _ => DialogAction::None,
                 }
-                KeyCode::Up => self.deck_selected = self.deck_selected.saturating_sub(1),
-                KeyCode::Down => {
-                    self.deck_selected = (self.deck_selected + 1).min(self.decks.len());
-                }
-                KeyCode::Esc => {
-                    self.dialog_open = false;
+            };
+            match action {
+                DialogAction::None => {}
+                DialogAction::StartStudy => self.start_study(),
+                DialogAction::CreateDeck => self.open_create_deck_form(),
+                DialogAction::EditDeck(deck) => self.open_edit_deck_form(&deck),
+                DialogAction::Close => {
+                    self.dialog = None;
                     self.enter_ask();
                 }
-                _ => {}
             }
             return false;
         }
@@ -1623,7 +1859,7 @@ impl App {
         match key.code {
             KeyCode::Esc => self.enter_ask(),
             KeyCode::Enter => self.submit_input(),
-            KeyCode::Char('/') => self.open_deck_dialog(),
+            KeyCode::Char('/') => self.open_study_dialog(),
             _ => self.input.handle_key(key),
         }
     }
@@ -1732,7 +1968,7 @@ impl App {
 
     /// Open the human New-deck form (Name + Description) from the picker.
     fn open_create_deck_form(&mut self) {
-        self.dialog_open = false;
+        self.dialog = None;
         self.deck_form = Some(DeckFormState {
             kind: DeckFormKind::Create,
             fields: vec![
@@ -1746,7 +1982,7 @@ impl App {
 
     /// Open the human edit-description form for one deck from the picker.
     fn open_edit_deck_form(&mut self, deck: &Deck) {
-        self.dialog_open = false;
+        self.dialog = None;
         self.deck_form = Some(DeckFormState {
             kind: DeckFormKind::Edit { deck_id: deck.id },
             fields: vec![ModifyField::text_field("Description", &deck.description)],
@@ -1771,7 +2007,7 @@ impl App {
             KeyCode::Esc => {
                 self.deck_form = None;
                 self.mode = Mode::Ask;
-                self.dialog_open = true;
+                self.open_study_dialog();
             }
             KeyCode::Enter => self.submit_deck_form(),
             KeyCode::Tab => {
@@ -1894,12 +2130,14 @@ impl App {
                         "Deck '{deck_name}' description updated: {description}"
                     )));
                 }
-                if let Some(position) = self.decks.iter().position(|deck| deck.id == deck_id) {
-                    self.deck_selected = position;
-                }
+                let position = self.decks.iter().position(|deck| deck.id == deck_id);
                 self.deck_form = None;
                 self.mode = Mode::Ask;
-                self.dialog_open = true;
+                self.open_study_dialog();
+                if let (Some(dialog), Some(position)) = (self.dialog.as_mut(), position) {
+                    dialog.column = 0;
+                    dialog.cursor = position;
+                }
             }
         }
     }
@@ -2078,8 +2316,8 @@ impl App {
                 self.render_guide_bar(frame, guide_area);
             }
         }
-        if self.dialog_open {
-            self.render_deck_dialog(frame);
+        if self.dialog.is_some() {
+            self.render_study_dialog(frame);
         }
     }
 
@@ -2119,36 +2357,71 @@ impl App {
         frame.render_widget(bar, area);
     }
 
-    fn render_deck_dialog(&self, frame: &mut Frame) {
-        let height = ((self.decks.len() + 3) as u16).clamp(5, 20);
-        let popup = centered_popup(frame.area(), 30, height);
+    fn render_study_dialog(&self, frame: &mut Frame) {
+        let Some(dialog) = self.dialog.as_ref() else {
+            return;
+        };
+        let columns = 1 + dialog.axes.len();
+        let max_rows = (0..columns)
+            .map(|c| dialog_rows(dialog, c))
+            .max()
+            .unwrap_or(0);
+        let height = ((max_rows + 2) as u16).clamp(5, 24);
+        let width = ((columns as u16) * 24).clamp(30, 110);
+        let popup = centered_popup(frame.area(), width, height);
         frame.render_widget(Clear, popup);
-        let mut items: Vec<ListItem> = self
-            .decks
-            .iter()
-            .map(|deck| {
-                let is_active = self
-                    .active_deck
-                    .as_ref()
-                    .is_some_and(|active| active.id == deck.id);
-                if is_active {
-                    ListItem::new(format!("● {}", deck.name))
-                } else {
-                    ListItem::new(deck.name.clone())
-                }
-            })
-            .collect();
-        items.push(ListItem::new("New deck…"));
-        let list = List::new(items)
-            .highlight_style(Style::new().bg(Color::Blue).fg(Color::White))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Decks (/ · e edit)"),
-            );
-        let mut state = ratatui::widgets::ListState::default();
-        state.select(Some(self.deck_selected));
-        frame.render_stateful_widget(list, popup, &mut state);
+        let areas = Layout::horizontal(vec![Constraint::Fill(1); columns]).split(popup);
+        for (index, area) in areas.iter().enumerate() {
+            let focused = index == dialog.column;
+            let (title, items): (String, Vec<ListItem>) = if index == 0 {
+                let mut rows: Vec<ListItem> = dialog
+                    .decks
+                    .iter()
+                    .zip(&dialog.deck_selected)
+                    .map(|(deck, selected)| {
+                        ListItem::new(format!(
+                            "[{}] {}",
+                            if *selected { "x" } else { " " },
+                            deck.name
+                        ))
+                    })
+                    .collect();
+                rows.push(ListItem::new("New deck…"));
+                ("Decks".to_string(), rows)
+            } else {
+                let axis = &dialog.axes[index - 1];
+                let rows = axis
+                    .values
+                    .iter()
+                    .zip(&axis.selected)
+                    .map(|(value, selected)| {
+                        ListItem::new(format!("[{}] {}", if *selected { "x" } else { " " }, value))
+                    })
+                    .collect();
+                (axis.key.clone(), rows)
+            };
+            let border_style = if focused {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            let list = List::new(items)
+                .highlight_style(Style::new().bg(Color::White).fg(Color::Black))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title)
+                        .border_style(border_style)
+                        .title_style(border_style),
+                );
+            let mut state = ratatui::widgets::ListState::default();
+            if focused {
+                state.select(Some(dialog.cursor));
+            }
+            frame.render_stateful_widget(list, *area, &mut state);
+        }
     }
 }
 
@@ -2852,6 +3125,43 @@ mod tests {
         );
         assert!(tool_call_from_fields(&update_call, &["  ".into(), "anything".into()]).is_err());
         assert!(tool_call_from_fields(&deck_call, &["Fruits".into()]).is_err());
+    }
+
+    #[test]
+    fn build_tag_filter_groups_selected_and_omits_empty() {
+        let axes = vec![
+            TagAxisState {
+                key: "part_of_speech".to_string(),
+                values: vec!["noun".to_string(), "verb".to_string()],
+                selected: vec![true, false],
+            },
+            TagAxisState {
+                key: "usage".to_string(),
+                values: vec!["informal".to_string(), "formal".to_string()],
+                selected: vec![false, false],
+            },
+        ];
+        assert_eq!(
+            build_tag_filter(&axes),
+            json!({ "part_of_speech": ["noun"] })
+        );
+        assert_eq!(build_tag_filter(&[]), json!({}));
+        assert_eq!(tag_filter_summary(&axes), "part_of_speech=noun");
+
+        let decks = vec![
+            Deck {
+                id: Uuid::nil(),
+                name: "a".to_string(),
+                description: String::new(),
+            },
+            Deck {
+                id: Uuid::new_v4(),
+                name: "b".to_string(),
+                description: String::new(),
+            },
+        ];
+        assert_eq!(selected_deck_ids(&decks, &[false, true]), vec![decks[1].id]);
+        assert!(selected_deck_ids(&decks, &[false, false]).is_empty());
     }
 
     #[test]

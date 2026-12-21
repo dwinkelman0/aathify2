@@ -155,3 +155,28 @@ RETURNS TABLE (
   WHERE ct.card_id = p_card_id
   ORDER BY t.key_name, t.name;
 $$ LANGUAGE SQL;
+
+-- Filtered study queue: same columns/order as next_due_card (V3), with
+-- the deck/tag restriction applied via card_in_study_filter (V3).
+CREATE OR REPLACE FUNCTION next_due_card_filtered(
+  p_deck_ids   UUID[],
+  p_tag_filter JSONB
+)
+RETURNS TABLE (
+  id            UUID,
+  deck_id       UUID,
+  front         TEXT,
+  back          TEXT,
+  due_at        TIMESTAMPTZ,
+  state         TEXT,
+  interval_days DOUBLE PRECISION,
+  ease_factor   DOUBLE PRECISION
+) AS $$
+  SELECT c.id, c.deck_id, c.front, c.back, c.due_at, c.state,
+         c.interval_days, c.ease_factor
+    FROM cards c
+   WHERE c.due_at <= NOW()
+     AND card_in_study_filter(c.id, p_deck_ids, p_tag_filter)
+   ORDER BY c.due_at ASC
+   LIMIT 1;
+$$ LANGUAGE SQL;
