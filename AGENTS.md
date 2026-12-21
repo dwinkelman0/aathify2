@@ -9,4 +9,4 @@ All database operations should be coded directly in SQL.
 - Scheduling and other database-side logic belongs in SQL functions (for example `apply_review_push`), not reimplemented in Rust.
 - Rust `DbSession` methods stay thin wrappers: one method performs one SQL function call and maps the resulting rows.
 - New database operations are added as SQL functions in a migration first, then exposed through a thin `DbSession` method if application code needs them.
-- Sole exceptions: admin `CREATE DATABASE`/`DROP DATABASE` (they cannot run inside the target database, so the name is validated and quoted in Rust) and `apply_migration_sql`, which executes a `.sql` migration file's contents verbatim.
+- Sole exception: the card_review example's temp-instance lifecycle — admin `CREATE DATABASE`/`DROP DATABASE` (they cannot run inside the target database, so the example validates the `[a-z0-9_]{1,63}` name in Rust, then quotes it) and applying a `.sql` migration file's contents verbatim — is done with tokio-postgres directly in the example, not in `srs_db`; `srs_db` contains only SQL function calls.

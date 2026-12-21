@@ -122,3 +122,65 @@ async fn review_moves_due_and_updates_progress() {
 
     db.delete_deck(deck).await.expect("cleanup delete_deck");
 }
+
+/// plan_review: a fresh card (interval 0, schema-default ease 2.5) plans
+/// Good at 3.0 days; after that review is pushed, the updated card plans
+/// Easy at ~3 * 2.5 * 1.3 = 9.75 days with ease 2.65.
+#[tokio::test]
+#[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
+async fn plan_review_advances_from_the_card_state() {
+    let Some(db) = connect().await else { return };
+
+    let deck = db
+        .create_deck(&format!("plan-review {}", Uuid::new_v4()), Some("live"))
+        .await
+        .expect("create_deck");
+    let card = db
+        .create_card(deck, "front", "back")
+        .await
+        .expect("create_card");
+
+    // Fresh card: interval_days 0, ease_factor default 2.5 -> Good plans a
+    // first 3-day step and leaves the ease alone.
+    let good = db.plan_review(card, 3).await.expect("plan_review good");
+    assert_eq!(good.interval_after, 3.0);
+    assert_eq!(good.ease_after, 2.5);
+
+    // Push the planned Good review so the card snapshot advances.
+    let applied = db
+        .push_review(ReviewInput {
+            review_id: Uuid::new_v4(),
+            card_id: card,
+            reviewed_at: Utc::now(),
+            rating: 3,
+            requested_retention: 0.9,
+            interval_before: 0.0,
+            interval_after: good.interval_after,
+            ease_before: 2.5,
+            ease_after: good.ease_after,
+            stability_before: None,
+            stability_after: None,
+            difficulty_before: None,
+            difficulty_after: None,
+            duration_ms: 1_500,
+            metadata: json!({ "source": "due_progress" }),
+            origin_node_id: None,
+        })
+        .await
+        .expect("push_review");
+    assert!(applied, "first push must be newly applied");
+
+    // From the updated card (interval 3, ease 2.5), Easy plans
+    // 3 * 2.5 * 1.3 days and eases up by 0.15.
+    let easy = db.plan_review(card, 4).await.expect("plan_review easy");
+    assert!(
+        (easy.interval_after - 9.75).abs() < 1e-9,
+        "Easy interval should be ~3 * 2.5 * 1.3: {easy:?}"
+    );
+    assert!(
+        (easy.ease_after - 2.65).abs() < 1e-9,
+        "Easy ease should be ~2.5 + 0.15: {easy:?}"
+    );
+
+    db.delete_deck(deck).await.expect("cleanup delete_deck");
+}

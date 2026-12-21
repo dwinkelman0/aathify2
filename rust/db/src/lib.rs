@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use tokio_postgres::{Client, NoTls};
@@ -37,6 +37,13 @@ pub struct ReviewInput {
     pub duration_ms: i32,
     pub metadata: JsonValue,
     pub origin_node_id: Option<Uuid>,
+}
+
+/// Planned scheduling values for one grade, computed by SQL `plan_review`.
+#[derive(Debug, PartialEq, Clone)]
+pub struct ReviewPlan {
+    pub interval_after: f64,
+    pub ease_after: f64,
 }
 
 /// The next card due for review in a deck (front/back included, unlike `CardRow`).
@@ -82,15 +89,6 @@ impl DbSession {
             let _ = connection.await;
         });
         Ok(Self { client })
-    }
-
-    /// Execute a migration file's SQL text directly (no Flyway runtime).
-    ///
-    /// For the temp-database lifecycle in examples and tests: apply the
-    /// `flyway/migrations/*.sql` files, in order, to a fresh database.
-    pub async fn apply_migration_sql(&self, sql: &str) -> Result<()> {
-        self.client.batch_execute(sql).await?;
-        Ok(())
     }
 
     /// Insert a deck, returning its id.
@@ -182,6 +180,19 @@ impl DbSession {
             )
             .await?;
         Ok(row.get(0))
+    }
+
+    /// Fetch the interval/ease the SQL planner schedules for grading
+    /// `card_id` with `rating` (1..=4). Errors when the card does not exist.
+    pub async fn plan_review(&self, card_id: Uuid, rating: i16) -> Result<ReviewPlan> {
+        let row = self
+            .client
+            .query_one("SELECT * FROM plan_review($1, $2)", &[&card_id, &rating])
+            .await?;
+        Ok(ReviewPlan {
+            interval_after: row.get(0),
+            ease_after: row.get(1),
+        })
     }
 
     /// Stamp a successful sync for `local_node_id`.
@@ -277,105 +288,5 @@ impl DbSession {
             total_count: row.get(1),
             next_due_at: row.get(2),
         })
-    }
-}
-
-/// Validate a database name for [`create_database`]/[`drop_database`]:
-/// 1..=63 chars from `[a-z0-9_]`, so it can be safely quoted as an identifier.
-fn validate_database_name(name: &str) -> Result<()> {
-    let is_valid = !name.is_empty()
-        && name.len() <= 63
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if is_valid {
-        Ok(())
-    } else {
-        Err(anyhow!(
-            "invalid database name: expected 1..=63 chars from [a-z0-9_]"
-        ))
-    }
-}
-
-/// Replace the database path in a Postgres URL, keeping credentials and any
-/// query string. Only the returned string carries credentials — callers must
-/// never print or log it.
-///
-/// `postgres://user@localhost:5432/postgres?sslmode=disable` with `cards`
-/// becomes `postgres://user@localhost:5432/cards?sslmode=disable`; a URL
-/// without a path (`postgres://localhost:5432`) gains one.
-pub fn replace_dbname(url: &str, name: &str) -> String {
-    let (base, query) = match url.split_once('?') {
-        Some((base, query)) => (base, format!("?{query}")),
-        None => (url, String::new()),
-    };
-    let after_scheme = base.find("://").map_or(0, |idx| idx + 3);
-    let replaced = match base[after_scheme..].find('/') {
-        Some(idx) => format!("{}{}", &base[..after_scheme + idx + 1], name),
-        None => format!("{base}/{name}"),
-    };
-    format!("{replaced}{query}")
-}
-
-/// Create a database over a raw admin connection, returning its connection URL.
-///
-/// `name` must satisfy `[a-z0-9_]{1,63}` (validated in Rust, then quoted).
-/// The returned URL inherits the admin URL's credentials — never print it.
-pub async fn create_database(admin_url: &str, name: &str) -> Result<String> {
-    validate_database_name(name)?;
-    let (client, connection) = tokio_postgres::connect(admin_url, NoTls).await?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    client
-        .batch_execute(&format!("CREATE DATABASE \"{name}\""))
-        .await?;
-    Ok(replace_dbname(admin_url, name))
-}
-
-/// Drop a database over a raw admin connection (no error when it is absent).
-///
-/// `name` must satisfy `[a-z0-9_]{1,63}`. `WITH (FORCE)` terminates sessions
-/// still attached to the database, so this is safe to call right after the
-/// app's own connection to it closes.
-pub async fn drop_database(admin_url: &str, name: &str) -> Result<()> {
-    validate_database_name(name)?;
-    let (client, connection) = tokio_postgres::connect(admin_url, NoTls).await?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-        .await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replace_dbname_swaps_only_the_path() {
-        assert_eq!(
-            replace_dbname("postgres://user:pw@localhost:5432/postgres", "cards_1"),
-            "postgres://user:pw@localhost:5432/cards_1"
-        );
-        assert_eq!(
-            replace_dbname("postgres://localhost:5432", "cards"),
-            "postgres://localhost:5432/cards"
-        );
-        assert_eq!(
-            replace_dbname("postgres://u@h:5432/db?sslmode=disable", "x"),
-            "postgres://u@h:5432/x?sslmode=disable"
-        );
-    }
-
-    #[test]
-    fn validate_database_name_accepts_only_sanitized_names() {
-        assert!(validate_database_name("aathify_cards_123").is_ok());
-        assert!(validate_database_name("").is_err());
-        assert!(validate_database_name("Bad-Name").is_err());
-        assert!(validate_database_name("cards; DROP TABLE decks").is_err());
-        assert!(validate_database_name(&"a".repeat(64)).is_err());
     }
 }

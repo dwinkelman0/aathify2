@@ -2,6 +2,9 @@
 //! example uses: create a database over an admin connection, apply the
 //! Flyway migrations, seed a deck, read the due queue, and drop it again.
 //!
+//! The lifecycle helpers below manage the temp database with tokio-postgres
+//! directly, as the example does; seeding and queries go through `DbSession`.
+//!
 //! Ignored by default (needs a live Postgres): run with
 //! `cargo test -p srs-db --test temp_database -- --ignored` and
 //! `TEST_DATABASE_URL` (or `DATABASE_URL`) set. The URL is never printed.
@@ -9,7 +12,8 @@
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
-use srs_db::{create_database, drop_database, replace_dbname, DbSession, DueCard};
+use srs_db::{DbSession, DueCard};
+use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 /// Test/user URL when set, or `DATABASE_URL` as a fallback (never printed).
@@ -20,9 +24,54 @@ fn database_url() -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-/// Admin URL derived from the test URL by swapping its path for `postgres`.
+/// Admin URL derived from the test URL by swapping its path for `postgres`
+/// (the same swap the card_review example performs on `DATABASE_URL`).
 fn admin_url() -> Option<String> {
     database_url().map(|url| replace_dbname(&url, "postgres"))
+}
+
+/// Replace the database path in a Postgres URL, keeping credentials and any
+/// query string.
+fn replace_dbname(url: &str, name: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, format!("?{query}")),
+        None => (url, String::new()),
+    };
+    let after_scheme = base.find("://").map_or(0, |idx| idx + 3);
+    let replaced = match base[after_scheme..].find('/') {
+        Some(idx) => format!("{}{}", &base[..after_scheme + idx + 1], name),
+        None => format!("{base}/{name}"),
+    };
+    format!("{replaced}{query}")
+}
+
+/// Open a raw Postgres connection; the URL is never printed.
+async fn connect_postgres(url: &str) -> Result<Client> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+/// Create a temp database over the admin connection, returning its URL.
+/// The name is generated below from `[a-z0-9_]`, then quoted.
+async fn create_database(admin_url: &str, name: &str) -> Result<String> {
+    let client = connect_postgres(admin_url).await?;
+    client
+        .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+        .await?;
+    Ok(replace_dbname(admin_url, name))
+}
+
+/// Drop the temp database (no error when it is absent); `WITH (FORCE)`
+/// terminates any session still attached.
+async fn drop_database(admin_url: &str, name: &str) -> Result<()> {
+    let client = connect_postgres(admin_url).await?;
+    client
+        .batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+        .await?;
+    Ok(())
 }
 
 /// Locate `flyway/migrations` in the working directory or ancestors.
@@ -52,22 +101,29 @@ fn sorted_migrations() -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
-/// Connect, apply migrations, seed one card, and fetch it from the due queue.
-/// Folds errors into `Result` so the caller can drop the database first.
-async fn seed_due_card(temp_url: &str) -> Result<(Uuid, Option<DueCard>)> {
-    let db = DbSession::connect(temp_url).await?;
+/// Apply every sorted migration file verbatim to the temp database.
+async fn apply_migrations(temp_url: &str) -> Result<()> {
+    let client = connect_postgres(temp_url).await?;
     let migrations = sorted_migrations().ok_or_else(|| anyhow!("missing flyway/migrations"))?;
     for path in migrations {
         let sql = std::fs::read_to_string(&path)?;
-        db.apply_migration_sql(&sql).await?;
+        client.batch_execute(&sql).await?;
     }
+    Ok(())
+}
+
+/// Migrate, then connect, seed one card, and fetch it from the due queue.
+/// Folds errors into `Result` so the caller can drop the database first.
+async fn migrate_and_seed(temp_url: &str) -> Result<(Uuid, Option<DueCard>)> {
+    apply_migrations(temp_url).await?;
+    let db = DbSession::connect(temp_url).await?;
     let deck = db.create_deck("lifecycle", None).await?;
     let card = db.create_card(deck, "front", "back").await?;
     let due = db.next_due_card(deck).await?;
     Ok((card, due))
 }
 
-/// create_database -> migrate -> seed -> next_due_card -> drop_database.
+/// create -> migrate -> seed -> next_due_card -> drop.
 #[tokio::test]
 #[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
 async fn temp_database_lifecycle_seeds_and_drops() {
@@ -79,11 +135,11 @@ async fn temp_database_lifecycle_seeds_and_drops() {
     let temp_url = create_database(&admin, &name)
         .await
         .expect("create_database");
-    let seeded = seed_due_card(&temp_url).await;
+    let seeded = migrate_and_seed(&temp_url).await;
     drop_database(&admin, &name)
         .await
         .expect("drop_database (created above)");
-    let (card, due) = seeded.expect("seed the temp database");
+    let (card, due) = seeded.expect("migrate and seed the temp database");
     let due = due.expect("seeded card is due");
     assert_eq!(due.id, card);
     assert_eq!((due.front.as_str(), due.back.as_str()), ("front", "back"));

@@ -12,8 +12,11 @@
 //! localhost default. Connection URLs are never printed.
 
 use std::{
+    future::Future,
     io::{self, Stdout},
     path::PathBuf,
+    pin::Pin,
+    time::Instant,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -32,9 +35,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use serde_json::json;
-use srs_db::{
-    create_database, drop_database, replace_dbname, DbSession, Deck, DueCard, ReviewInput,
-};
+use srs_db::{DbSession, Deck, DueCard, ReviewInput};
 use srs_tui::chat::{
     card::{Card, CardReviewPhase, CardReviewState, Rating},
     chat_history::ChatHistory,
@@ -42,6 +43,7 @@ use srs_tui::chat::{
     message::Message,
 };
 use tokio::runtime::Handle;
+use tokio_postgres::NoTls;
 use uuid::Uuid;
 
 const GREETING: &str =
@@ -89,10 +91,25 @@ struct App {
     mode: Mode,
     db: DbSession,
     handle: Handle,
+    /// Temp-database URL the session runs on, kept so a dropped connection
+    /// can try exactly one reconnect mid-session. Carries credentials —
+    /// never print or log it.
+    temp_db_url: String,
+    /// Latched when that reconnect attempt fails: the server is unreachable,
+    /// one notice was posted, and every further DB call is a no-op until the
+    /// example is restarted. Scroll, input, help, and quit stay live.
+    db_down: bool,
     deck_id: Uuid,
     /// Card under review (the last one seen when none is due), kept for
     /// question context and the grade write.
     current: Option<DueCard>,
+    /// Instant the current card was shown; a grade reports the elapsed
+    /// thinking time as the review duration.
+    card_shown_at: Instant,
+    /// Review id for the card under review, regenerated per card shown and
+    /// stable across failed writes so a retry replays the same id and
+    /// `apply_review_push` stays idempotent on it.
+    pending_review_id: Uuid,
     decks: Vec<Deck>,
     deck_selected: usize,
     dialog_open: bool,
@@ -108,20 +125,48 @@ fn card_from_due(card: &DueCard) -> Card {
     }
 }
 
-/// Map a UI rating to its review-row values: the 1..=4 rating code and the
-/// follow-up interval in days. Minimal fixed steps so a graded card leaves
-/// the due queue; real FSRS-style scheduling is later work.
-fn review_plan(rating: Rating) -> (i16, f64) {
+/// Longest error chain shown in an info bubble.
+const MAX_ERROR_CHARS: usize = 600;
+
+/// The one info bubble posted when the database becomes unreachable
+/// mid-session and the reconnect attempt fails; DB work no-ops until the
+/// example is restarted. Kept short — no raw tokio-postgres error chains.
+const DB_CONNECTION_LOST: &str = "Database connection lost — restart the example to reconnect.";
+
+/// Map a UI rating to its review-row rating code (1..=4, matching the SQL
+/// `plan_review`/`apply_review_push` semantics).
+fn map_rating(rating: Rating) -> i16 {
     match rating {
-        Rating::Again => (1, 0.01),
-        Rating::Hard => (2, 1.0),
-        Rating::Good => (3, 3.0),
-        Rating::Easy => (4, 7.0),
+        Rating::Again => 1,
+        Rating::Hard => 2,
+        Rating::Good => 3,
+        Rating::Easy => 4,
     }
 }
 
+/// Error text for an info bubble, truncated to [`MAX_ERROR_CHARS`] chars.
+fn truncate_error(err: &anyhow::Error) -> String {
+    format!("{err:#}").chars().take(MAX_ERROR_CHARS).collect()
+}
+
+/// Pinned boxed future for one session call: `Handle::block_on` runs it
+/// without requiring `Send`.
+type SessionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Outcome of a database call attempted through [`App::db_with_retry`].
+enum DbOutcome<T> {
+    /// The call succeeded, on the first try or after a reconnect.
+    Success(T),
+    /// The reconnect itself failed: [`App::db_down`] is latched and the
+    /// single connection-lost notice was posted; the caller just stops.
+    Down,
+    /// The call still failed on a live (reconnected) session: a
+    /// non-connection error, reported as before with a truncated bubble.
+    Failed(anyhow::Error),
+}
+
 impl App {
-    fn build_app(db: DbSession, handle: Handle, deck_id: Uuid) -> Self {
+    fn build_app(db: DbSession, handle: Handle, deck_id: Uuid, temp_db_url: String) -> Self {
         let mut history = ChatHistory::new([Message::new_assistant(GREETING.to_string())]);
         history.scroll_to_bottom();
         let mut app = Self {
@@ -130,8 +175,12 @@ impl App {
             mode: Mode::Waiting,
             db,
             handle,
+            temp_db_url,
+            db_down: false,
             deck_id,
             current: None,
+            card_shown_at: Instant::now(),
+            pending_review_id: Uuid::nil(),
             decks: Vec::new(),
             deck_selected: 0,
             dialog_open: false,
@@ -140,63 +189,164 @@ impl App {
         app
     }
 
+    /// Run one database call, retrying it once through a fresh connection
+    /// when it fails. `op` receives the session to run against, so the retry
+    /// runs against the replacement session after a successful reconnect.
+    ///
+    /// - first-try or retry success → [`DbOutcome::Success`]
+    /// - reconnect fails (server unreachable) → [`DbOutcome::Down`]:
+    ///   `db_down` is latched and the single notice is posted
+    /// - the retry fails on the reconnected session → [`DbOutcome::Failed`]:
+    ///   a non-connection error, reported as before
+    fn db_with_retry<T>(
+        &mut self,
+        op: impl for<'a> Fn(&'a mut DbSession) -> SessionFuture<'a, Result<T>>,
+    ) -> DbOutcome<T> {
+        if let Ok(value) = self.handle.block_on(op(&mut self.db)) {
+            return DbOutcome::Success(value);
+        }
+        // Exactly one reconnect attempt; failure means the server is gone.
+        if !self.reconnect_db() {
+            self.latch_db_down();
+            return DbOutcome::Down;
+        }
+        // The server answered, so retry the call once on the fresh session.
+        match self.handle.block_on(op(&mut self.db)) {
+            Ok(value) => DbOutcome::Success(value),
+            Err(err) => DbOutcome::Failed(err),
+        }
+    }
+
+    /// Try one reconnect to the temp database; on success the fresh session
+    /// replaces the dropped one. The URL carries credentials and is never
+    /// printed.
+    fn reconnect_db(&mut self) -> bool {
+        match self.handle.block_on(DbSession::connect(&self.temp_db_url)) {
+            Ok(db) => {
+                self.db = db;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Latch the database as down and post the single connection-lost
+    /// notice. Idempotent, so a latched app can never re-post it.
+    fn latch_db_down(&mut self) {
+        if self.db_down {
+            return;
+        }
+        self.db_down = true;
+        self.history
+            .push_info_message(String::from(DB_CONNECTION_LOST));
+    }
+
     /// Load the next due card from the database and push its review bubble.
-    /// An empty due queue posts an info bubble and leaves the mode alone.
+    /// An empty due queue posts an info bubble and leaves the mode alone. A
+    /// dropped connection gets one reconnect+retry; a failing reconnect
+    /// latches `db_down`, after which this is a no-op.
     fn push_next_card(&mut self) {
-        match self.handle.block_on(self.db.next_due_card(self.deck_id)) {
-            Ok(Some(card)) => {
+        if self.db_down {
+            return;
+        }
+        let deck_id = self.deck_id;
+        let card = match self
+            .db_with_retry(|db| Box::pin(async move { db.next_due_card(deck_id).await }))
+        {
+            DbOutcome::Success(card) => card,
+            DbOutcome::Down => return,
+            DbOutcome::Failed(err) => {
+                self.history.push_info_message(format!(
+                    "Could not load the next card: {}",
+                    truncate_error(&err)
+                ));
+                return;
+            }
+        };
+        match card {
+            Some(card) => {
                 self.current = Some(card.clone());
+                self.card_shown_at = Instant::now();
+                self.pending_review_id = Uuid::new_v4();
                 self.history.push_card_review(CardReviewState {
                     card: card_from_due(&card),
                     phase: CardReviewPhase::Prompting,
                 });
                 self.mode = Mode::Review;
             }
-            Ok(None) => {
+            None => {
                 self.history
                     .push_info_message(String::from("No cards due in this deck right now."));
-            }
-            Err(err) => {
-                self.history
-                    .push_info_message(format!("Could not load the next card: {err:#}"));
             }
         }
     }
 
-    /// Grade the shown card: flip the review bubble to its graded phase, then
-    /// write the review row so the card leaves the due queue (minimal fixed
-    /// intervals; real scheduling is later work).
+    /// Grade the shown card: plan the interval/ease in SQL, write the review
+    /// row, then flip the bubble to its graded phase. A dropped connection
+    /// gets one reconnect+retry per call — the plan is read-only, and the
+    /// write replays the same pending review id so `apply_review_push` stays
+    /// idempotent. A failing reconnect latches `db_down` (grading no-ops
+    /// afterwards); any other failure posts an info bubble with the
+    /// truncated error and keeps the card in review, so a retry reuses the
+    /// same pending review id with a fresh plan and duration.
     fn grade_current(&mut self, rating: Rating) {
+        if self.db_down {
+            return;
+        }
         let Some(card) = self.current.clone() else {
             return;
         };
-        let (code, interval) = review_plan(rating);
-        if !self.history.grade_current_card(rating) {
-            return;
-        }
-        self.mode = Mode::Waiting;
+        let code = map_rating(rating);
+        let card_id = card.id;
+        let plan = match self
+            .db_with_retry(|db| Box::pin(async move { db.plan_review(card_id, code).await }))
+        {
+            DbOutcome::Success(plan) => plan,
+            DbOutcome::Down => return,
+            DbOutcome::Failed(err) => {
+                self.history
+                    .push_info_message(format!("Could not plan review: {}", truncate_error(&err)));
+                return;
+            }
+        };
         let review = ReviewInput {
-            review_id: Uuid::new_v4(),
+            review_id: self.pending_review_id,
             card_id: card.id,
             reviewed_at: Utc::now(),
             rating: code,
             requested_retention: 0.9,
             interval_before: card.interval_days,
-            interval_after: interval,
+            interval_after: plan.interval_after,
             ease_before: card.ease_factor,
-            ease_after: card.ease_factor,
+            ease_after: plan.ease_after,
             stability_before: None,
             stability_after: None,
             difficulty_before: None,
             difficulty_after: None,
-            duration_ms: 0,
-            metadata: json!({}),
-            origin_node_id: None,
+            duration_ms: self
+                .card_shown_at
+                .elapsed()
+                .as_millis()
+                .min(i32::MAX as u128) as i32,
+            metadata: json!({ "source": "card_review" }),
+            origin_node_id: Some(Uuid::nil()),
         };
-        if let Err(err) = self.handle.block_on(self.db.push_review(review)) {
-            self.history
-                .push_info_message(format!("Could not save the review: {err:#}"));
+        match self.db_with_retry(|db| {
+            let review = review.clone();
+            Box::pin(async move { db.push_review(review).await })
+        }) {
+            DbOutcome::Success(_) => {}
+            DbOutcome::Down => return,
+            DbOutcome::Failed(err) => {
+                self.history
+                    .push_info_message(format!("Failed to save review: {}", truncate_error(&err)));
+                return;
+            }
         }
+        if !self.history.grade_current_card(rating) {
+            return;
+        }
+        self.mode = Mode::Waiting;
     }
 
     fn enter_help(&mut self) {
@@ -217,6 +367,11 @@ impl App {
 
     /// Open the deck picker with the deck list loaded from the database.
     fn open_deck_dialog(&mut self) {
+        if self.db_down {
+            // Database already latched down: skip the query rather than
+            // posting another error bubble.
+            return;
+        }
         match self.handle.block_on(self.db.list_decks()) {
             Ok(decks) => {
                 self.deck_selected = decks
@@ -422,12 +577,34 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// Admin connection URL for the temp-database lifecycle.
-fn resolve_admin_url() -> String {
-    if let Some(url) = non_empty_env("AATHIFY_ADMIN_DATABASE_URL") {
+/// Replace the database path in a Postgres URL, keeping credentials and any
+/// query string. Only the returned string carries credentials — callers must
+/// never print or log it.
+///
+/// `postgres://user@localhost:5432/postgres?sslmode=disable` with `cards`
+/// becomes `postgres://user@localhost:5432/cards?sslmode=disable`; a URL
+/// without a path (`postgres://localhost:5432`) gains one.
+fn replace_dbname(url: &str, name: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, format!("?{query}")),
+        None => (url, String::new()),
+    };
+    let after_scheme = base.find("://").map_or(0, |idx| idx + 3);
+    let replaced = match base[after_scheme..].find('/') {
+        Some(idx) => format!("{}{}", &base[..after_scheme + idx + 1], name),
+        None => format!("{base}/{name}"),
+    };
+    format!("{replaced}{query}")
+}
+
+/// Admin connection URL for the temp-database lifecycle: the
+/// `AATHIFY_ADMIN_DATABASE_URL` value, else `DATABASE_URL` with its database
+/// path swapped for `postgres`, else a localhost default. Never printed.
+fn derive_admin_url(admin_env: Option<String>, database_env: Option<String>) -> String {
+    if let Some(url) = admin_env {
         return url;
     }
-    if let Some(url) = non_empty_env("DATABASE_URL") {
+    if let Some(url) = database_env {
         return replace_dbname(&url, "postgres");
     }
     String::from("postgres://postgres@localhost:5432/postgres")
@@ -447,9 +624,7 @@ fn find_migrations_dir() -> Result<PathBuf> {
         };
         dir = parent.to_path_buf();
     }
-    Err(anyhow!(
-        "flyway/migrations not found in cwd ancestors"
-    ))
+    Err(anyhow!("flyway/migrations not found in cwd ancestors"))
 }
 
 /// Flyway migration files (`flyway/migrations/*.sql`), sorted by filename so
@@ -464,32 +639,107 @@ fn migration_files() -> Result<Vec<PathBuf>> {
         .collect();
     files.sort();
     if files.is_empty() {
-        return Err(anyhow!(
-            "no *.sql migrations found in {}",
-            dir.display()
-        ));
+        return Err(anyhow!("no *.sql migrations found in {}", dir.display()));
     }
     Ok(files)
 }
 
-/// Create the temp database, apply the Flyway migrations, and seed the demo
-/// deck. Returns the session plus the seeded deck id.
-async fn setup_session(admin_url: &str, temp_name: &str) -> Result<(DbSession, Uuid)> {
-    // A crashed run may have left a same-named database behind (pids recycle).
-    let _ = drop_database(admin_url, temp_name).await;
-    let temp_url = create_database(admin_url, temp_name)
-        .await
-        .context("create temp database")?;
-    let db = DbSession::connect(&temp_url)
-        .await
-        .context("connect temp database")?;
-    let migrations = migration_files()?;
-    for path in migrations {
-        let sql = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        db.apply_migration_sql(&sql)
+/// Validate a temp-database name for the lifecycle helpers below:
+/// 1..=63 chars from `[a-z0-9_]`, so it can be safely quoted as an identifier.
+fn validate_database_name(name: &str) -> Result<()> {
+    let is_valid = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if is_valid {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "invalid database name: expected 1..=63 chars from [a-z0-9_]"
+        ))
+    }
+}
+
+/// Open a raw Postgres connection; the URL carries credentials and is
+/// never printed.
+async fn connect_postgres(url: &str) -> Result<tokio_postgres::Client> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+/// Create the temp database over an admin connection, returning its URL.
+///
+/// `name` must satisfy `[a-z0-9_]{1,63}` (validated, then quoted). The
+/// returned URL inherits the admin URL's credentials — never print it.
+async fn create_temp_database(admin_url: &str, name: &str) -> Result<String> {
+    validate_database_name(name)?;
+    let client = connect_postgres(admin_url).await?;
+    client
+        .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+        .await?;
+    Ok(replace_dbname(admin_url, name))
+}
+
+/// Drop the temp database over an admin connection (no error when absent).
+///
+/// `WITH (FORCE)` terminates sessions still attached to the database, so
+/// this is safe to call right after the app's own connection to it closes.
+async fn drop_temp_database(admin_url: &str, name: &str) -> Result<()> {
+    validate_database_name(name)?;
+    let client = connect_postgres(admin_url).await?;
+    client
+        .batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+        .await?;
+    Ok(())
+}
+
+/// Apply every sorted `flyway/migrations/*.sql` file verbatim to the temp
+/// database over a direct tokio-postgres connection.
+async fn apply_migrations(temp_url: &str) -> Result<()> {
+    let client = connect_postgres(temp_url).await?;
+    for path in migration_files()? {
+        let sql =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        client
+            .batch_execute(&sql)
             .await
             .with_context(|| format!("apply migration {}", path.display()))?;
     }
+    Ok(())
+}
+
+/// Create the temp database, apply the Flyway migrations, and seed the demo
+/// deck. Returns the session, the seeded deck id, and the temp-database URL
+/// (kept by the app for one mid-session reconnect attempt).
+async fn setup_session(admin_url: &str, temp_name: &str) -> Result<(DbSession, Uuid, String)> {
+    // A crashed run may have left a same-named database behind (pids recycle).
+    let _ = drop_temp_database(admin_url, temp_name).await;
+    let temp_url = create_temp_database(admin_url, temp_name)
+        .await
+        .context("create temp database")?;
+    // The temp database now exists, so this function owns its cleanup: any
+    // later failure drops it (best-effort) before propagating the original
+    // error. The caller does not retry the drop, keeping the
+    // Postgres-unreachable path to a single clear message.
+    match migrate_connect_seed(&temp_url).await {
+        Ok((db, deck_id)) => Ok((db, deck_id, temp_url)),
+        Err(err) => {
+            let _ = drop_temp_database(admin_url, temp_name).await;
+            Err(err)
+        }
+    }
+}
+
+/// Migrate the temp database, connect a session, and seed the demo deck.
+async fn migrate_connect_seed(temp_url: &str) -> Result<(DbSession, Uuid)> {
+    apply_migrations(temp_url).await?;
+    let db = DbSession::connect(temp_url)
+        .await
+        .context("connect temp database")?;
     let deck_id = db.create_deck(DECK_NAME, None).await?;
     for (translit, english) in TAMIL_VOCAB {
         db.create_card(deck_id, english, translit).await?;
@@ -498,31 +748,36 @@ async fn setup_session(admin_url: &str, temp_name: &str) -> Result<(DbSession, U
 }
 
 /// Best-effort temp-database cleanup; a failure warns on stderr, not fatally.
-fn drop_temp_database(runtime: &tokio::runtime::Runtime, admin_url: &str, temp_name: &str) {
-    if let Err(err) = runtime.block_on(drop_database(admin_url, temp_name)) {
+fn cleanup_temp_database(runtime: &tokio::runtime::Runtime, admin_url: &str, temp_name: &str) {
+    if let Err(err) = runtime.block_on(drop_temp_database(admin_url, temp_name)) {
         eprintln!("card_review: could not drop temp database {temp_name}: {err:#}");
     }
 }
 
 /// Enter the alternate screen, run the review loop, restore the terminal.
-fn run_ui(db: DbSession, handle: Handle, deck_id: Uuid) -> Result<()> {
+fn run_ui(db: DbSession, handle: Handle, deck_id: Uuid, temp_db_url: String) -> Result<()> {
     let mut terminal = init_terminal(io::stdout())?;
-    let mut app = App::build_app(db, handle, deck_id);
+    let mut app = App::build_app(db, handle, deck_id, temp_db_url);
     let result = run(&mut terminal, &mut app);
     restore_terminal(&mut terminal);
     result
 }
 
 fn main() -> Result<()> {
-    let admin_url = resolve_admin_url();
+    let admin_url = derive_admin_url(
+        non_empty_env("AATHIFY_ADMIN_DATABASE_URL"),
+        non_empty_env("DATABASE_URL"),
+    );
     let temp_name = format!("aathify_cards_{}", std::process::id());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let (db, deck_id) = match runtime.block_on(setup_session(&admin_url, &temp_name)) {
+    let (db, deck_id, temp_db_url) = match runtime.block_on(setup_session(&admin_url, &temp_name)) {
         Ok(setup) => setup,
         Err(err) => {
-            drop_temp_database(&runtime, &admin_url, &temp_name);
+            // setup_session already dropped anything it created, so there is
+            // nothing to clean up here; attempting another drop would only add
+            // a confusing second error when Postgres is unreachable.
             eprintln!(
                 "card_review: could not prepare the temp review database.\n{err:#}\n\
                  Set AATHIFY_ADMIN_DATABASE_URL (or DATABASE_URL) to a reachable Postgres and retry."
@@ -538,10 +793,10 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
 
-    let task = runtime.spawn_blocking(move || run_ui(db, handle, deck_id));
+    let task = runtime.spawn_blocking(move || run_ui(db, handle, deck_id, temp_db_url));
     let join = runtime.block_on(task);
     // The temp database is dropped however the UI ended, panics included.
-    drop_temp_database(&runtime, &admin_url, &temp_name);
+    cleanup_temp_database(&runtime, &admin_url, &temp_name);
     match join {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(err),
@@ -585,4 +840,39 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
         DisableMouseCapture
     );
     let _ = terminal.show_cursor();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fake URLs only: the admin env value wins; otherwise `DATABASE_URL`
+    /// gets only its path swapped for `postgres`; otherwise the localhost
+    /// default. The swap keeps credentials and query strings.
+    #[test]
+    fn derive_admin_url_prefers_admin_env_then_swapped_path() {
+        assert_eq!(
+            replace_dbname("postgres://user:pw@localhost:5432/postgres", "cards_1"),
+            "postgres://user:pw@localhost:5432/cards_1"
+        );
+        assert_eq!(
+            replace_dbname("postgres://localhost:5432", "cards"),
+            "postgres://localhost:5432/cards"
+        );
+        assert_eq!(
+            derive_admin_url(Some(String::from("postgres://admin@db:5432/maint")), None),
+            "postgres://admin@db:5432/maint"
+        );
+        assert_eq!(
+            derive_admin_url(
+                None,
+                Some(String::from("postgres://u@h:5432/app?sslmode=disable"))
+            ),
+            "postgres://u@h:5432/postgres?sslmode=disable"
+        );
+        assert_eq!(
+            derive_admin_url(None, None),
+            "postgres://postgres@localhost:5432/postgres"
+        );
+    }
 }
