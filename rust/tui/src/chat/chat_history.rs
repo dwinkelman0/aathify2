@@ -74,12 +74,12 @@ impl ChatHistory {
     }
 
     pub fn grade_current_card(&mut self, rating: Rating) -> bool {
-        if let Some(message) = self.messages.iter_mut().rev().find(|message| {
-            matches!(
-                message.content,
-                crate::chat::message::MessageContent::CardReview(_)
-            )
-        }) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.is_card_review())
+        {
             message.grade_card(rating);
             self.scroll_to_bottom();
             true

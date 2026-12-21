@@ -63,17 +63,27 @@ impl Message {
         }
     }
 
-    pub fn reveal_card(&mut self) {
+    pub fn is_card_review(&self) -> bool {
+        matches!(self.content, MessageContent::CardReview(_))
+    }
+
+    fn set_card_phase(&mut self, phase: crate::chat::card::CardReviewPhase) {
         if let MessageContent::CardReview(state) = &mut self.content {
-            state.phase = crate::chat::card::CardReviewPhase::Revealed;
+            state.phase = phase;
             self.bubble_cache.borrow_mut().clear();
         }
     }
 
-    pub fn grade_card(&mut self, rating: Rating) {
-        if let MessageContent::CardReview(state) = &mut self.content {
-            state.phase = crate::chat::card::CardReviewPhase::Graded(rating);
-            self.bubble_cache.borrow_mut().clear();
+    pub fn reveal_card(&mut self) {
+        self.set_card_phase(crate::chat::card::CardReviewPhase::Revealed);
+    }
+
+    pub fn grade_card(&mut self, rating: Rating) -> bool {
+        if self.is_card_review() {
+            self.set_card_phase(crate::chat::card::CardReviewPhase::Graded(rating));
+            true
+        } else {
+            false
         }
     }
 
@@ -104,7 +114,6 @@ impl Message {
                     line: line.clone(),
                     style: Style::new().fg(Color::LightYellow).italic(),
                 },
-                None,
                 width,
             )),
         }

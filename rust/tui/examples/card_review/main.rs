@@ -56,7 +56,6 @@ struct App {
     mode: Mode,
     deck: Vec<Card>,
     deck_pos: usize,
-    current: Card,
     dialog_open: bool,
 }
 
@@ -92,6 +91,10 @@ fn build_tamil_deck() -> Vec<Card> {
 }
 
 impl App {
+    fn current_card(&self) -> Card {
+        self.deck[(self.deck_pos + self.deck.len() - 1) % self.deck.len()].clone()
+    }
+
     fn build_app() -> Self {
         let deck = build_tamil_deck();
         let first = deck[0].clone();
@@ -108,7 +111,6 @@ impl App {
             input: ChatInput::default(),
             mode: Mode::Review,
             deck_pos: 1,
-            current: first.clone(),
             deck,
             dialog_open: false,
         }
@@ -116,7 +118,6 @@ impl App {
 
     fn push_next_card(&mut self) {
         let card = self.deck[self.deck_pos % self.deck.len()].clone();
-        self.current = card.clone();
         self.deck_pos = self.deck_pos.wrapping_add(1);
         self.history.push_card_review(CardReviewState {
             card,
@@ -132,17 +133,19 @@ impl App {
     }
 
     fn enter_help(&mut self) {
-        if self.mode != Mode::CardHelp {
-            self.mode = Mode::CardHelp;
-            self.history.push_assistant_message(HELP_TEXT.to_string());
+        if self.mode == Mode::CardHelp {
+            return;
         }
+        self.mode = Mode::CardHelp;
+        self.history.push_assistant_message(HELP_TEXT.to_string());
     }
 
     fn enter_ask(&mut self) {
-        if self.mode != Mode::Ask {
-            self.mode = Mode::Ask;
-            self.history.push_assistant_message(ASK_TEXT.to_string());
+        if self.mode == Mode::Ask {
+            return;
         }
+        self.mode = Mode::Ask;
+        self.history.push_assistant_message(ASK_TEXT.to_string());
     }
 
     fn open_deck_dialog(&mut self) {
@@ -156,14 +159,14 @@ impl App {
 
     fn submit_input(&mut self) {
         let lines = self.input.take();
-        if lines.iter().all(|line| line.to_string().trim().is_empty()) {
-            return;
-        }
         let question = lines
             .iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        if question.trim().is_empty() {
+            return;
+        }
         if self.mode == Mode::CardHelp {
             self.ask_question_about_current_card(Text::from(question.clone()));
         } else {
@@ -176,7 +179,7 @@ impl App {
     /// Push a quoted iMessage-style reply about the card under review.
     fn ask_question_about_current_card(&mut self, question: Text<'static>) {
         self.history
-            .push_card_question(self.current.clone(), question);
+            .push_card_question(self.current_card(), question);
     }
 
     /// Handle a key event. Returns true when the app should quit.
@@ -206,7 +209,24 @@ impl App {
         false
     }
 
+    fn handle_scroll_key(&mut self, key: event::KeyEvent) -> bool {
+        match key.code {
+            KeyCode::PageUp => {
+                self.history.scroll_up(5);
+                true
+            }
+            KeyCode::PageDown => {
+                self.history.scroll_down(5);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_review_key(&mut self, key: event::KeyEvent) {
+        if self.handle_scroll_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('1') => self.grade_current(Rating::Again),
             KeyCode::Char('2') => self.grade_current(Rating::Hard),
@@ -214,30 +234,30 @@ impl App {
             KeyCode::Char('4') => self.grade_current(Rating::Easy),
             KeyCode::Char('?') => self.enter_help(),
             KeyCode::Esc => self.enter_ask(),
-            KeyCode::PageUp => self.history.scroll_up(5),
-            KeyCode::PageDown => self.history.scroll_down(5),
             _ => {}
         }
     }
 
     fn handle_waiting_key(&mut self, key: event::KeyEvent) {
+        if self.handle_scroll_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char(' ') => self.push_next_card(),
             KeyCode::Char('?') => self.enter_help(),
             KeyCode::Esc => self.enter_ask(),
-            KeyCode::PageUp => self.history.scroll_up(5),
-            KeyCode::PageDown => self.history.scroll_down(5),
             _ => {}
         }
     }
 
     fn handle_text_key(&mut self, key: event::KeyEvent) {
+        if self.handle_scroll_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.enter_ask(),
             KeyCode::Enter => self.submit_input(),
             KeyCode::Char('/') => self.open_deck_dialog(),
-            KeyCode::PageUp => self.history.scroll_up(5),
-            KeyCode::PageDown => self.history.scroll_down(5),
             _ => self.input.handle_key(key),
         }
     }
@@ -256,15 +276,10 @@ impl App {
     }
 
     fn render_guide_bar(&self, frame: &mut Frame, area: Rect) {
-        let text = if self.mode == Mode::Waiting {
-            GUIDE_WAITING
+        let (text, title) = if self.mode == Mode::Waiting {
+            (GUIDE_WAITING, "Review (graded)")
         } else {
-            GUIDE_REVIEW
-        };
-        let title = if self.mode == Mode::Waiting {
-            "Review (graded)"
-        } else {
-            "Review"
+            (GUIDE_REVIEW, "Review")
         };
         let bar = Paragraph::new(text)
             .style(Style::new().fg(Color::White))

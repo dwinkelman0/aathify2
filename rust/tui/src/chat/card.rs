@@ -1,4 +1,4 @@
-use ratatui::text::Text;
+use ratatui::{style::Color, text::Text};
 
 /// A flashcard under review.
 ///
@@ -33,4 +33,40 @@ pub enum CardReviewPhase {
 pub struct CardReviewState {
     pub card: Card,
     pub phase: CardReviewPhase,
+}
+
+impl Rating {
+    pub fn label(self) -> &'static str {
+        match self {
+            Rating::Again => "Again",
+            Rating::Hard => "Hard",
+            Rating::Good => "Good",
+            Rating::Easy => "Easy",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Rating::Again => Color::LightRed,
+            Rating::Hard => Color::LightYellow,
+            Rating::Good => Color::LightGreen,
+            Rating::Easy => Color::LightCyan,
+        }
+    }
+}
+
+impl CardReviewState {
+    pub fn shows_back(&self) -> bool {
+        match self.phase {
+            CardReviewPhase::Prompting => false,
+            CardReviewPhase::Revealed | CardReviewPhase::Graded(_) => true,
+        }
+    }
+
+    pub fn rating(&self) -> Option<Rating> {
+        match self.phase {
+            CardReviewPhase::Graded(rating) => Some(rating),
+            CardReviewPhase::Prompting | CardReviewPhase::Revealed => None,
+        }
+    }
 }

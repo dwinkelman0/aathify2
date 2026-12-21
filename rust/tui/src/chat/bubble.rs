@@ -6,13 +6,70 @@ use ratatui::{
     widgets::{Block, Clear, Padding, Paragraph, Widget},
 };
 
-use crate::chat::card::{CardReviewPhase, CardReviewState, Rating};
+use crate::chat::card::{CardReviewState, Rating};
 use crate::chat::wrap_lines::{
     divider_line, line_width, max_line_width, pad_line_to_width, truncate_line, wrap_text,
 };
 
+/// Shared box geometry: chat, card, and reply bubbles all fill the same 60%
+/// container share with the same padding, so one width rule covers all three.
+const BUBBLE_WIDTH_PCT: u16 = 60;
+const BUBBLE_H_PAD: u16 = 3;
+const BUBBLE_V_PAD: u16 = 1;
+
 fn eval_pct(value: u16, percentage: u16) -> u16 {
     (value * percentage).saturating_div(100)
+}
+
+/// Widest content row allowed for the standard 60% bubbles.
+fn capped_content_width(container_width: u16) -> u16 {
+    eval_pct(
+        container_width.saturating_sub(2 * BUBBLE_H_PAD),
+        BUBBLE_WIDTH_PCT,
+    )
+}
+
+fn bubble_width(content_width: u16, h_pad: u16) -> u16 {
+    content_width + h_pad * 2
+}
+
+fn bubble_height(row_count: usize, v_pad: u16) -> u16 {
+    row_count as u16 + v_pad * 2
+}
+
+/// Every row must overwrite all of its cells, otherwise a short row leaves
+/// stale glyphs from previous frames behind.
+fn pad_rows_to_width(lines: &mut [Line<'static>], width: u16) {
+    for line in lines.iter_mut() {
+        pad_line_to_width(line, width);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bubble_box(
+    area: Rect,
+    buf: &mut Buffer,
+    width: u16,
+    flex: Flex,
+    style: Style,
+    h_pad: u16,
+    v_pad: u16,
+    lines: Vec<Line<'static>>,
+    alignment: Alignment,
+    clear_first: bool,
+) {
+    let [content] =
+        Layout::horizontal([Constraint::Length(width)]).flex(flex).areas(area);
+    // `Block` paints style but not symbols, so boxes that must repaint every
+    // cell clear first; the padded rows then overwrite the cleared cells.
+    if clear_first {
+        Clear.render(content, buf);
+    }
+    let block = Block::new()
+        .padding(Padding::new(h_pad, h_pad, v_pad, v_pad))
+        .style(style);
+    let paragraph = Paragraph::new(lines).alignment(alignment).block(block);
+    paragraph.render(content, buf);
 }
 
 pub trait Bubble {
@@ -25,15 +82,10 @@ pub trait Bubble {
 #[derive(Debug, Clone)]
 pub struct ChatBubble {
     lines: Vec<Line<'static>>,
+    content_width: u16,
     style: Style,
     alignment: Alignment,
     flex: Flex,
-}
-
-mod chat {
-    pub(super) const WIDTH_PERCENTAGE: u16 = 60;
-    pub(super) const HORIZONTAL_PADDING: u16 = 3;
-    pub(super) const VERTICAL_PADDING: u16 = 1;
 }
 
 impl ChatBubble {
@@ -45,15 +97,13 @@ impl ChatBubble {
         alignment: Alignment,
         flex: Flex,
     ) -> Self {
-        let max_width = eval_pct(width - 2 * chat::HORIZONTAL_PADDING, chat::WIDTH_PERCENTAGE);
+        let max_width = capped_content_width(width);
         let mut lines = wrap_text(&text.into(), max_width);
-        // Pad every row to the widest row so short rows overwrite stale cells.
         let content_width = max_line_width(&lines);
-        for line in lines.iter_mut() {
-            pad_line_to_width(line, content_width);
-        }
+        pad_rows_to_width(&mut lines, content_width);
         Self {
             lines,
+            content_width,
             style,
             alignment,
             flex,
@@ -63,32 +113,26 @@ impl ChatBubble {
 
 impl Bubble for ChatBubble {
     fn get_width(&self) -> u16 {
-        max_line_width(&self.lines) + chat::HORIZONTAL_PADDING * 2
+        bubble_width(self.content_width, BUBBLE_H_PAD)
     }
 
     fn get_height(&self) -> u16 {
-        self.lines.len() as u16 + chat::VERTICAL_PADDING * 2
+        bubble_height(self.lines.len(), BUBBLE_V_PAD)
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
-            .flex(self.flex)
-            .areas(area);
-
-        let block = Block::new()
-            .padding(Padding::new(
-                chat::HORIZONTAL_PADDING,
-                chat::HORIZONTAL_PADDING,
-                chat::VERTICAL_PADDING,
-                chat::VERTICAL_PADDING,
-            ))
-            .style(self.style);
-
-        let paragraph = Paragraph::new(self.lines.clone())
-            .alignment(self.alignment)
-            .block(block);
-
-        paragraph.render(content, buf);
+        render_bubble_box(
+            area,
+            buf,
+            self.get_width(),
+            self.flex,
+            self.style,
+            BUBBLE_H_PAD,
+            BUBBLE_V_PAD,
+            self.lines.clone(),
+            self.alignment,
+            false,
+        );
     }
 }
 
@@ -99,7 +143,6 @@ pub struct InfoPart {
 
 pub struct InfoBubble {
     title: InfoPart,
-    body: Option<InfoPart>,
 }
 
 mod info {
@@ -111,37 +154,25 @@ mod info {
 }
 
 impl InfoBubble {
-    pub fn new(title: InfoPart, body: Option<InfoPart>, width: u16) -> Self {
+    pub fn new(title: InfoPart, width: u16) -> Self {
         let max_width = eval_pct(width, info::WIDTH_PERCENTAGE).min(info::MAX_WIDTH);
-        let requested_title_width = line_width(&title.line);
-        if let Some(_) = &body {
-            todo!();
-        } else {
-            let title_width = requested_title_width
-                .min(info::MAX_TITLE_WIDTH - 2 * info::HORIZONTAL_PADDING)
-                .min(max_width - 2 * info::HORIZONTAL_PADDING);
-            let mut line = truncate_line(&title.line, title_width, Some(info::TRUNCATION_SUFFIX));
-            pad_line_to_width(&mut line, title_width);
-            Self {
-                title: InfoPart {
-                    line,
-                    style: title.style,
-                },
-                body,
-            }
+        let title_width = line_width(&title.line)
+            .min(info::MAX_TITLE_WIDTH - 2 * info::HORIZONTAL_PADDING)
+            .min(max_width - 2 * info::HORIZONTAL_PADDING);
+        let mut line = truncate_line(&title.line, title_width, Some(info::TRUNCATION_SUFFIX));
+        pad_line_to_width(&mut line, title_width);
+        Self {
+            title: InfoPart {
+                line,
+                style: title.style,
+            },
         }
     }
 }
 
 impl Bubble for InfoBubble {
     fn get_width(&self) -> u16 {
-        let title_width = line_width(&self.title.line) + 2 * info::HORIZONTAL_PADDING;
-        let body_width = if let Some(body) = &self.body {
-            line_width(&body.line) + 2 * info::HORIZONTAL_PADDING
-        } else {
-            0
-        };
-        title_width.max(body_width)
+        bubble_width(line_width(&self.title.line), info::HORIZONTAL_PADDING)
     }
 
     fn get_height(&self) -> u16 {
@@ -149,24 +180,18 @@ impl Bubble for InfoBubble {
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
-            .flex(Flex::Start)
-            .areas(area);
-
-        let block = Block::new()
-            .padding(Padding::new(
-                info::HORIZONTAL_PADDING,
-                info::HORIZONTAL_PADDING,
-                0,
-                0,
-            ))
-            .style(self.title.style);
-
-        let paragraph = Paragraph::new(self.title.line.clone())
-            .alignment(Alignment::Left)
-            .block(block);
-
-        paragraph.render(content, buf);
+        render_bubble_box(
+            area,
+            buf,
+            self.get_width(),
+            Flex::Start,
+            self.title.style,
+            info::HORIZONTAL_PADDING,
+            0,
+            vec![self.title.line.clone()],
+            Alignment::Left,
+            false,
+        );
     }
 }
 
@@ -186,9 +211,6 @@ pub struct CardBubble {
 
 mod card_bubble {
     use super::*;
-    pub(super) const WIDTH_PERCENTAGE: u16 = 60;
-    pub(super) const HORIZONTAL_PADDING: u16 = 3;
-    pub(super) const VERTICAL_PADDING: u16 = 1;
     pub(super) const FRONT_LABEL: &str = "Question";
     pub(super) const BACK_LABEL: &str = "Answer";
     pub(super) fn base_style() -> Style {
@@ -220,24 +242,12 @@ fn apply_front_style(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn pick_rating_color(rating: Rating) -> Color {
-    if matches!(rating, Rating::Again) {
-        Color::LightRed
-    } else if matches!(rating, Rating::Hard) {
-        Color::LightYellow
-    } else if matches!(rating, Rating::Good) {
-        Color::LightGreen
-    } else {
-        Color::LightCyan
-    }
-}
-
 fn build_rating_line(rating: Rating) -> Line<'static> {
     Line::from(vec![
         Span::styled("Rating: ".to_string(), card_bubble::label_style()),
         Span::styled(
-            render_rating(rating).to_string(),
-            Style::new().fg(pick_rating_color(rating)).bold(),
+            rating.label().to_string(),
+            Style::new().fg(rating.color()).bold(),
         ),
     ])
 }
@@ -245,21 +255,16 @@ fn build_rating_line(rating: Rating) -> Line<'static> {
 impl CardBubble {
     /// `width` is that of the container in which the bubble resides.
     pub fn new(state: &CardReviewState, width: u16) -> Self {
-        let max_width =
-            eval_pct(width - 2 * card_bubble::HORIZONTAL_PADDING, card_bubble::WIDTH_PERCENTAGE);
+        let max_width = capped_content_width(width);
         let front_label = build_label_line(card_bubble::FRONT_LABEL);
         let front_rows = apply_front_style(wrap_text(&state.card.front, max_width));
         let back_label = build_label_line(card_bubble::BACK_LABEL);
-        let back_rows: Vec<Line<'static>> = match &state.phase {
-            CardReviewPhase::Prompting => Vec::new(),
-            CardReviewPhase::Revealed | CardReviewPhase::Graded(_) => {
-                wrap_text(&state.card.back, max_width)
-            }
+        let back_rows: Vec<Line<'static>> = if state.shows_back() {
+            wrap_text(&state.card.back, max_width)
+        } else {
+            Vec::new()
         };
-        let rating_row: Option<Line<'static>> = match &state.phase {
-            CardReviewPhase::Graded(rating) => Some(build_rating_line(*rating)),
-            _ => None,
-        };
+        let rating_row: Option<Line<'static>> = state.rating().map(build_rating_line);
         // Fixed content width shared by every card for a given container.
         let divider = || divider_line(max_width, card_bubble::divider_style());
         let mut lines = vec![front_label];
@@ -273,26 +278,12 @@ impl CardBubble {
             lines.push(divider());
             lines.push(rating);
         }
-        for line in lines.iter_mut() {
-            pad_line_to_width(line, max_width);
-        }
+        pad_rows_to_width(&mut lines, max_width);
         Self {
             lines,
             content_width: max_width,
             style: card_bubble::base_style(),
         }
-    }
-}
-
-fn render_rating(rating: Rating) -> &'static str {
-    if matches!(rating, Rating::Again) {
-        "Again"
-    } else if matches!(rating, Rating::Hard) {
-        "Hard"
-    } else if matches!(rating, Rating::Good) {
-        "Good"
-    } else {
-        "Easy"
     }
 }
 
@@ -311,9 +302,6 @@ pub struct ReplyBubble {
 
 mod reply {
     use super::*;
-    pub(super) const WIDTH_PERCENTAGE: u16 = 60;
-    pub(super) const HORIZONTAL_PADDING: u16 = 3;
-    pub(super) const VERTICAL_PADDING: u16 = 1;
     pub(super) const MIN_CONTENT_WIDTH: u16 = 10;
     pub(super) const BAR: &str = "┃ ";
     pub(super) const TRUNCATION_SUFFIX: &str = " ...";
@@ -360,26 +348,21 @@ impl ReplyBubble {
         question: &Text<'static>,
         width: u16,
     ) -> Self {
-        let max_width =
-            eval_pct(width - 2 * reply::HORIZONTAL_PADDING, reply::WIDTH_PERCENTAGE);
+        let max_width = capped_content_width(width);
         let quote_width = max_width.saturating_sub(2);
         let quote_lines = vec![
             build_quote_line(&card.front, quote_width),
             build_quote_line(&card.back, quote_width),
         ];
         let question_rows = wrap_text(question, max_width);
-        let mut measured: Vec<Line<'static>> = Vec::new();
-        measured.extend(quote_lines.iter().cloned());
-        measured.extend(question_rows.iter().cloned());
-        let content_width = max_line_width(&measured)
+        let content_width = max_line_width(&quote_lines)
+            .max(max_line_width(&question_rows))
             .max(reply::MIN_CONTENT_WIDTH)
             .min(max_width);
         let mut lines = quote_lines;
         lines.push(divider_line(content_width, reply::divider_style()));
         lines.extend(question_rows);
-        for line in lines.iter_mut() {
-            pad_line_to_width(line, content_width);
-        }
+        pad_rows_to_width(&mut lines, content_width);
         Self {
             lines,
             content_width,
@@ -390,73 +373,51 @@ impl ReplyBubble {
 
 impl Bubble for CardBubble {
     fn get_width(&self) -> u16 {
-        self.content_width + card_bubble::HORIZONTAL_PADDING * 2
+        bubble_width(self.content_width, BUBBLE_H_PAD)
     }
 
     fn get_height(&self) -> u16 {
-        self.lines.len() as u16 + card_bubble::VERTICAL_PADDING * 2
+        bubble_height(self.lines.len(), BUBBLE_V_PAD)
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        // Box centered in the container, content left-aligned inside it.
-        let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
-            .flex(Flex::Center)
-            .areas(area);
-
-        // `Block` paints style but not symbols, so clear the box first and
-        // let the padded rows repaint every cell.
-        Clear.render(content, buf);
-
-        let block = Block::new()
-            .padding(Padding::new(
-                card_bubble::HORIZONTAL_PADDING,
-                card_bubble::HORIZONTAL_PADDING,
-                card_bubble::VERTICAL_PADDING,
-                card_bubble::VERTICAL_PADDING,
-            ))
-            .style(self.style);
-
-        let paragraph = Paragraph::new(self.lines.clone())
-            .alignment(Alignment::Left)
-            .block(block);
-
-        paragraph.render(content, buf);
+        render_bubble_box(
+            area,
+            buf,
+            self.get_width(),
+            Flex::Center,
+            self.style,
+            BUBBLE_H_PAD,
+            BUBBLE_V_PAD,
+            self.lines.clone(),
+            Alignment::Left,
+            true,
+        );
     }
 }
 
 impl Bubble for ReplyBubble {
     fn get_width(&self) -> u16 {
-        self.content_width + reply::HORIZONTAL_PADDING * 2
+        bubble_width(self.content_width, BUBBLE_H_PAD)
     }
 
     fn get_height(&self) -> u16 {
-        self.lines.len() as u16 + reply::VERTICAL_PADDING * 2
+        bubble_height(self.lines.len(), BUBBLE_V_PAD)
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        // User-side bubble: pinned end, question right-aligned inside it.
-        let [content] = Layout::horizontal([Constraint::Length(self.get_width())])
-            .flex(Flex::End)
-            .areas(area);
-
-        // `Block` paints style but not symbols, so clear the box first and
-        // let the padded rows repaint every cell.
-        Clear.render(content, buf);
-
-        let block = Block::new()
-            .padding(Padding::new(
-                reply::HORIZONTAL_PADDING,
-                reply::HORIZONTAL_PADDING,
-                reply::VERTICAL_PADDING,
-                reply::VERTICAL_PADDING,
-            ))
-            .style(self.style);
-
-        let paragraph = Paragraph::new(self.lines.clone())
-            .alignment(Alignment::Right)
-            .block(block);
-
-        paragraph.render(content, buf);
+        render_bubble_box(
+            area,
+            buf,
+            self.get_width(),
+            Flex::End,
+            self.style,
+            BUBBLE_H_PAD,
+            BUBBLE_V_PAD,
+            self.lines.clone(),
+            Alignment::Right,
+            true,
+        );
     }
 }
 
@@ -473,7 +434,7 @@ mod tests {
                 front: Text::from("front text"),
                 back: Text::from("back text"),
             },
-            phase: CardReviewPhase::Prompting,
+            phase: crate::chat::card::CardReviewPhase::Prompting,
         };
         let prompting = CardBubble::new(&state, 100);
         let prompting_text = prompting
@@ -486,11 +447,11 @@ mod tests {
         assert!(!prompting_text.contains("back text"));
         let prompting_height = prompting.get_height();
         let revealed = CardReviewState {
-            phase: CardReviewPhase::Revealed,
+            phase: crate::chat::card::CardReviewPhase::Revealed,
             ..state
         };
         let revealed_height = CardBubble::new(&revealed, 100).get_height();
-        assert_eq!(prompting_height, 2 + card_bubble::VERTICAL_PADDING * 2);
+        assert_eq!(prompting_height, 2 + BUBBLE_V_PAD * 2);
         assert!(revealed_height > prompting_height);
     }
 
@@ -502,7 +463,7 @@ mod tests {
                 front: Text::from("nanri"),
                 back: Text::from("thank you"),
             },
-            phase: CardReviewPhase::Prompting,
+            phase: crate::chat::card::CardReviewPhase::Prompting,
         };
         let long = CardReviewState {
             card: Card {
@@ -512,7 +473,7 @@ mod tests {
                 ),
                 back: Text::from("an equally long back that also wraps across rows"),
             },
-            phase: CardReviewPhase::Graded(Rating::Good),
+            phase: crate::chat::card::CardReviewPhase::Graded(Rating::Good),
         };
         let short_bubble = CardBubble::new(&short, 100);
         let long_bubble = CardBubble::new(&long, 100);
@@ -538,5 +499,4 @@ mod tests {
         assert!(text.contains("vannakkam"), "quote must reference card back");
         assert!(text.contains("how do I pronounce this?"));
     }
-
 }
