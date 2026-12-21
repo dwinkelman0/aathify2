@@ -30,6 +30,17 @@ pub enum ToolCall {
     /// Add a card to an existing deck.
     #[serde(rename = "add_card")]
     AddCard(AddCardArgs),
+    /// Replace the tags of an existing card (matched by deck + front).
+    #[serde(rename = "set_card_tags")]
+    SetCardTags(SetCardTagsArgs),
+}
+
+/// One dynamic tag assignment: a `key` (tag axis, e.g. `part_of_speech`)
+/// and one `value` under it. A card may carry several values per key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagValue {
+    pub key: String,
+    pub value: String,
 }
 
 /// Arguments for [`ToolCall::AddDeck`]: `name` is the new deck's title and
@@ -41,20 +52,35 @@ pub struct AddDeckArgs {
 }
 
 /// Arguments for [`ToolCall::AddCard`]: `deck_name` identifies the existing
-/// deck receiving the card, and `front`/`back` are the card's two sides.
+/// deck receiving the card, `front`/`back` are the card's two sides, and
+/// `tags` are dynamic (key, value) assignments applied at creation.
+/// `tags` defaults empty so older call JSON without it still parses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddCardArgs {
     pub deck_name: String,
     pub front: String,
     pub back: String,
+    #[serde(default)]
+    pub tags: Vec<TagValue>,
+}
+
+/// Arguments for [`ToolCall::SetCardTags`]: `deck_name` + `front` identify
+/// the card, `tags` replace its values per key mentioned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetCardTagsArgs {
+    pub deck_name: String,
+    pub front: String,
+    pub tags: Vec<TagValue>,
 }
 
 impl ToolCall {
-    /// The provider function name for this call: `"add_deck"` or `"add_card"`.
+    /// The provider function name for this call: `"add_deck"`,
+    /// `"add_card"`, or `"set_card_tags"`.
     pub fn name(&self) -> &'static str {
         match self {
             ToolCall::AddDeck(_) => "add_deck",
             ToolCall::AddCard(_) => "add_card",
+            ToolCall::SetCardTags(_) => "set_card_tags",
         }
     }
 
@@ -66,6 +92,9 @@ impl ToolCall {
             }
             ToolCall::AddCard(args) => {
                 serde_json::to_string(args).expect("add_card args always serialize")
+            }
+            ToolCall::SetCardTags(args) => {
+                serde_json::to_string(args).expect("set_card_tags args always serialize")
             }
         }
     }
@@ -151,6 +180,10 @@ pub fn parse_function_call(name: &str, arguments: &str) -> anyhow::Result<ToolCa
             serde_json::from_str(arguments)
                 .with_context(|| format!("invalid arguments for tool call '{name}'"))?,
         )),
+        "set_card_tags" => Ok(ToolCall::SetCardTags(
+            serde_json::from_str(arguments)
+                .with_context(|| format!("invalid arguments for tool call '{name}'"))?,
+        )),
         other => Err(anyhow!("unknown tool call: '{other}'")),
     }
 }
@@ -187,9 +220,52 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
                     "properties": {
                         "deck_name": { "type": "string", "description": "Name of the existing deck receiving the card." },
                         "front": { "type": "string", "description": "The front of the card: the question or prompt." },
-                        "back": { "type": "string", "description": "The back of the card: the answer." }
+                        "back": { "type": "string", "description": "The back of the card: the answer." },
+                        "tags": {
+                            "type": "array",
+                            "description": "Dynamic tag assignments for the card (may be empty). Each item is one (key, value) pair, e.g. tag axis \"part_of_speech\" with value \"noun\".",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": { "type": "string", "description": "Tag axis name, e.g. part_of_speech or usage." },
+                                    "value": { "type": "string", "description": "Tag value under that key, e.g. noun or informal." }
+                                },
+                                "required": ["key", "value"],
+                                "additionalProperties": false
+                            }
+                        }
                     },
-                    "required": ["deck_name", "front", "back"],
+                    "required": ["deck_name", "front", "back", "tags"],
+                    "additionalProperties": false
+                },
+                "strict": true
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "set_card_tags",
+                "description": "Replace tags on an existing card. Call this when the user asks to tag, retag, or untag a card. Tags are complete replacement values per key mentioned.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "deck_name": { "type": "string", "description": "Name of the deck containing the card." },
+                        "front": { "type": "string", "description": "The front of the existing card to retag." },
+                        "tags": {
+                            "type": "array",
+                            "description": "Replacement tag assignments for the card; each key's values are replaced by the values sent for that key.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": { "type": "string", "description": "Tag axis name, e.g. part_of_speech or usage." },
+                                    "value": { "type": "string", "description": "Tag value under that key, e.g. noun or informal." }
+                                },
+                                "required": ["key", "value"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["deck_name", "front", "tags"],
                     "additionalProperties": false
                 },
                 "strict": true
@@ -778,6 +854,10 @@ mod tests {
             deck_name: String::from("Fruits"),
             front: String::from("apple"),
             back: String::from("a round fruit"),
+            tags: vec![TagValue {
+                key: String::from("part_of_speech"),
+                value: String::from("noun"),
+            }],
         })
     }
 
@@ -795,7 +875,7 @@ mod tests {
         let json = serde_json::to_string(&add_card()).expect("serialize add_card");
         assert_eq!(
             json,
-            r#"{"add_card":{"deck_name":"Fruits","front":"apple","back":"a round fruit"}}"#
+            r#"{"add_card":{"deck_name":"Fruits","front":"apple","back":"a round fruit","tags":[{"key":"part_of_speech","value":"noun"}]}}"#
         );
     }
 
@@ -816,10 +896,36 @@ mod tests {
         .expect("deserialize add_deck text");
         assert_eq!(deck, add_deck());
         let card: ToolCall = serde_json::from_str(
-            r#"{"add_card":{"deck_name":"Fruits","front":"apple","back":"a round fruit"}}"#,
+            r#"{"add_card":{"deck_name":"Fruits","front":"apple","back":"a round fruit","tags":[{"key":"part_of_speech","value":"noun"}]}}"#,
         )
         .expect("deserialize add_card text");
         assert_eq!(card, add_card());
+    }
+
+    #[test]
+    fn add_card_without_tags_field_defaults_empty_and_set_card_tags_parses() {
+        let parsed = parse_function_call(
+            "add_card",
+            r#"{"deck_name":"Fruits","front":"apple","back":"a round fruit"}"#,
+        )
+        .expect("old JSON without tags parses");
+        match parsed {
+            ToolCall::AddCard(args) => assert!(args.tags.is_empty()),
+            other => panic!("expected add_card, got {other:?}"),
+        }
+        let parsed = parse_function_call(
+            "set_card_tags",
+            r#"{"deck_name":"Fruits","front":"apple","tags":[{"key":"usage","value":"informal"}]}"#,
+        )
+        .expect("set_card_tags parses");
+        assert_eq!(parsed.name(), "set_card_tags");
+        match parsed {
+            ToolCall::SetCardTags(args) => {
+                assert_eq!(args.tags.len(), 1);
+                assert_eq!(args.tags[0].key, "usage");
+            }
+            other => panic!("expected set_card_tags, got {other:?}"),
+        }
     }
 
     #[test]
@@ -838,7 +944,7 @@ mod tests {
         assert_eq!(deck, add_deck());
         let card = parse_function_call(
             "add_card",
-            r#"{"deck_name":"Fruits","front":"apple","back":"a round fruit"}"#,
+            r#"{"deck_name":"Fruits","front":"apple","back":"a round fruit","tags":[{"key":"part_of_speech","value":"noun"}]}"#,
         )
         .expect("parse add_card call");
         assert_eq!(card, add_card());
@@ -883,11 +989,12 @@ mod tests {
                     .expect("tool definition has a name")
             })
             .collect();
-        assert_eq!(names, ["add_deck", "add_card"]);
+        assert_eq!(names, ["add_deck", "add_card", "set_card_tags"]);
 
-        let expected: [(&str, &[&str]); 2] = [
+        let expected: [(&str, &[&str]); 3] = [
             ("add_deck", &["name", "description"]),
-            ("add_card", &["deck_name", "front", "back"]),
+            ("add_card", &["deck_name", "front", "back", "tags"]),
+            ("set_card_tags", &["deck_name", "front", "tags"]),
         ];
         for (name, fields) in expected {
             let definition = definitions
@@ -916,10 +1023,22 @@ mod tests {
             sorted_fields.sort_unstable();
             assert_eq!(property_names, sorted_fields);
             for field in fields {
-                assert_eq!(
-                    properties.get(*field).expect("property present")["type"],
-                    "string"
-                );
+                let property = properties.get(*field).expect("property present");
+                if *field == "tags" {
+                    assert_eq!(property["type"], "array");
+                    let items = &property["items"];
+                    assert_eq!(items["type"], "object");
+                    assert_eq!(items["additionalProperties"], false);
+                    let item_required: Vec<&str> = items["required"]
+                        .as_array()
+                        .expect("item required is an array")
+                        .iter()
+                        .map(|field| field.as_str().expect("required field is a string"))
+                        .collect();
+                    assert_eq!(item_required, ["key", "value"]);
+                } else {
+                    assert_eq!(property["type"], "string");
+                }
             }
         }
     }

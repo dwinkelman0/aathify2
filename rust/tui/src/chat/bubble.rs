@@ -669,12 +669,13 @@ mod proposal {
         match call {
             ToolCall::AddDeck(_) => "NEW DECK",
             ToolCall::AddCard(_) => "NEW CARD",
+            ToolCall::SetCardTags(_) => "SET TAGS",
         }
     }
     pub(super) fn accent(call: &ToolCall) -> Color {
         match call {
             ToolCall::AddDeck(_) => Color::LightGreen,
-            ToolCall::AddCard(_) => Color::LightBlue,
+            ToolCall::AddCard(_) | ToolCall::SetCardTags(_) => Color::LightBlue,
         }
     }
     pub(super) fn bar_style(accent: Color) -> Style {
@@ -824,6 +825,46 @@ impl ProposalBubble {
                     quote_width,
                     accent,
                     Style::new(),
+                ));
+                if !args.tags.is_empty() {
+                    let tags = args
+                        .tags
+                        .iter()
+                        .map(|tag| format!("{}={}", tag.key, tag.value))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(build_bar_quote_line(
+                        &format!("Tags: {tags}"),
+                        quote_width,
+                        accent,
+                        proposal::dim_style(),
+                    ));
+                }
+            }
+            ToolCall::SetCardTags(args) => {
+                lines.push(build_bar_quote_line(
+                    &args.deck_name,
+                    quote_width,
+                    accent,
+                    proposal::name_style(),
+                ));
+                lines.push(build_bar_quote_line(
+                    &format!("Front: {}", args.front),
+                    quote_width,
+                    accent,
+                    Style::new(),
+                ));
+                let tags = args
+                    .tags
+                    .iter()
+                    .map(|tag| format!("{}={}", tag.key, tag.value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(build_bar_quote_line(
+                    &format!("Tags: {tags}"),
+                    quote_width,
+                    accent,
+                    proposal::dim_style(),
                 ));
             }
         }
@@ -1264,6 +1305,7 @@ mod tests {
             deck_name: "Fruits".to_string(),
             front: "apple".to_string(),
             back: "a round fruit".to_string(),
+            tags: Vec::new(),
         });
         let card = ProposalBubble::new(&card_call, &pending, 100);
         let card_text = bubble_text(&card);

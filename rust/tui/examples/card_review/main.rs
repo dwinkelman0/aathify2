@@ -46,7 +46,7 @@ use serde_json::json;
 use srs_db::{DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::agent::{
     AddCardArgs, AddDeckArgs, DriverEvent, PendingToolCall, PostActionChoice, ProposalChoice,
-    ProposalOutcome, ProviderConfig, RigDriver, RigMessage, ToolCall,
+    ProposalOutcome, ProviderConfig, RigDriver, RigMessage, SetCardTagsArgs, TagValue, ToolCall,
 };
 use srs_tui::chat::{
     card::{
@@ -160,19 +160,70 @@ const DECK_DESCRIPTION: &str = "Everyday spoken Tamil (kotuntamil) tuned to the 
 /// deck. Fronts are single-line ASCII English glosses to recall, backs
 /// are ISO 15919 romanizations; Tamil script is dropped to avoid
 /// terminal shaping issues.
-const TAMIL_VOCAB: [(&str, &str); 12] = [
-    ("vaṇakkam", "hello"),
-    ("naṉṟi", "thank you"),
-    ("taṇṇīr", "water"),
-    ("vīṭu", "house"),
-    ("puttakam", "book"),
-    ("naṇpaṉ", "friend"),
-    ("cāppāṭu", "food / meal"),
-    ("paḷḷi", "school"),
-    ("maram", "tree"),
-    ("pūṉai", "cat"),
-    ("nāy", "dog"),
-    ("cantōṣam", "happiness"),
+/// One seed card's (key, value) tag assignments.
+type SeedTags = &'static [(&'static str, &'static str)];
+
+const TAMIL_VOCAB: [(&str, &str, SeedTags); 12] = [
+    (
+        "vaṇakkam",
+        "hello",
+        &[("part_of_speech", "phrase"), ("usage", "informal")],
+    ),
+    (
+        "naṉṟi",
+        "thank you",
+        &[("part_of_speech", "phrase"), ("usage", "informal")],
+    ),
+    (
+        "taṇṇīr",
+        "water",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "vīṭu",
+        "house",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "puttakam",
+        "book",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "naṇpaṉ",
+        "friend",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "cāppāṭu",
+        "food / meal",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "paḷḷi",
+        "school",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "maram",
+        "tree",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "pūṉai",
+        "cat",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "nāy",
+        "dog",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
+    (
+        "cantōṣam",
+        "happiness",
+        &[("part_of_speech", "noun"), ("usage", "neutral")],
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +390,40 @@ struct App {
     edit_focus: usize,
 }
 
+/// Format tag assignments for the MODIFY Tags field:
+/// comma-separated `key=value` pairs (empty when untagged).
+fn format_tag_values(tags: &[TagValue]) -> String {
+    tags.iter()
+        .map(|tag| format!("{}={}", tag.key, tag.value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parse the MODIFY Tags field: comma-separated `key=value` pairs,
+/// whitespace-tolerant; empty text is no tags. Any nonempty part
+/// without `=` or with an empty key/value is an error.
+fn parse_tag_values(text: &str) -> Result<Vec<TagValue>, String> {
+    let mut tags = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!("tag '{part}' is not in key=value form"));
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() || value.is_empty() {
+            return Err(format!("tag '{part}' has an empty key or value"));
+        }
+        tags.push(TagValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    Ok(tags)
+}
+
 /// The MODIFY form's fields for a proposed call: (label, current value)
 /// per editable argument, in display order.
 fn form_fields_for_call(call: &ToolCall) -> Vec<(String, String)> {
@@ -351,6 +436,12 @@ fn form_fields_for_call(call: &ToolCall) -> Vec<(String, String)> {
             ("Deck".to_string(), args.deck_name.clone()),
             ("Front".to_string(), args.front.clone()),
             ("Back".to_string(), args.back.clone()),
+            ("Tags".to_string(), format_tag_values(&args.tags)),
+        ],
+        ToolCall::SetCardTags(args) => vec![
+            ("Deck".to_string(), args.deck_name.clone()),
+            ("Front".to_string(), args.front.clone()),
+            ("Tags".to_string(), format_tag_values(&args.tags)),
         ],
     }
 }
@@ -422,22 +513,27 @@ fn cycle_deck_index(index: usize, delta: i32, len: usize) -> usize {
 /// of silently switching decks.
 fn modify_fields_for_call(call: &ToolCall, deck_names: &[String]) -> Vec<ModifyField> {
     let pairs = form_fields_for_call(call);
+    let deck_name = match call {
+        ToolCall::AddDeck(_) => String::new(),
+        ToolCall::AddCard(args) => args.deck_name.clone(),
+        ToolCall::SetCardTags(args) => args.deck_name.clone(),
+    };
     match call {
         ToolCall::AddDeck(_) => pairs
             .into_iter()
             .map(|(label, value)| ModifyField::text_field(&label, &value))
             .collect(),
-        ToolCall::AddCard(args) => {
+        ToolCall::AddCard(_) | ToolCall::SetCardTags(_) => {
             let mut options = deck_names.to_vec();
-            if !args.deck_name.is_empty() && !options.contains(&args.deck_name) {
-                options.insert(0, args.deck_name.clone());
+            if !deck_name.is_empty() && !options.contains(&deck_name) {
+                options.insert(0, deck_name.clone());
             }
             if options.is_empty() {
-                options.push(args.deck_name.clone());
+                options.push(deck_name.clone());
             }
             let index = options
                 .iter()
-                .position(|name| name == &args.deck_name)
+                .position(|name| name == &deck_name)
                 .unwrap_or(0);
             let mut fields = vec![ModifyField {
                 label: "Deck".to_string(),
@@ -453,16 +549,14 @@ fn modify_fields_for_call(call: &ToolCall, deck_names: &[String]) -> Vec<ModifyF
 
 /// Rebuild a call of `original`'s variant from MODIFY form `values`
 /// (one per field, in [`form_fields_for_call`] order). Values are
-/// trimmed; a wrong count or any empty field is an error.
+/// trimmed; a wrong count or any empty non-Tags field is an error.
+/// The Tags field may be empty (no tags).
 fn tool_call_from_fields(original: &ToolCall, values: &[String]) -> Result<ToolCall, String> {
     let trimmed: Vec<&str> = values.iter().map(|value| value.trim()).collect();
-    if trimmed.iter().any(|value| value.is_empty()) {
-        return Err("all fields are required".to_string());
-    }
     match original {
         ToolCall::AddDeck(_) => {
-            if trimmed.len() != 2 {
-                return Err("expected 2 fields".to_string());
+            if trimmed.len() != 2 || trimmed.iter().any(|value| value.is_empty()) {
+                return Err("all fields are required".to_string());
             }
             Ok(ToolCall::AddDeck(AddDeckArgs {
                 name: trimmed[0].to_string(),
@@ -470,13 +564,30 @@ fn tool_call_from_fields(original: &ToolCall, values: &[String]) -> Result<ToolC
             }))
         }
         ToolCall::AddCard(_) => {
-            if trimmed.len() != 3 {
-                return Err("expected 3 fields".to_string());
+            if trimmed.len() != 4 {
+                return Err("expected 4 fields".to_string());
+            }
+            if trimmed[..3].iter().any(|value| value.is_empty()) {
+                return Err("all fields are required".to_string());
             }
             Ok(ToolCall::AddCard(AddCardArgs {
                 deck_name: trimmed[0].to_string(),
                 front: trimmed[1].to_string(),
                 back: trimmed[2].to_string(),
+                tags: parse_tag_values(trimmed[3])?,
+            }))
+        }
+        ToolCall::SetCardTags(_) => {
+            if trimmed.len() != 3 {
+                return Err("expected 3 fields".to_string());
+            }
+            if trimmed[..2].iter().any(|value| value.is_empty()) {
+                return Err("all fields are required".to_string());
+            }
+            Ok(ToolCall::SetCardTags(SetCardTagsArgs {
+                deck_name: trimmed[0].to_string(),
+                front: trimmed[1].to_string(),
+                tags: parse_tag_values(trimmed[2])?,
             }))
         }
     }
@@ -1247,7 +1358,7 @@ impl App {
         match awaiting.approved.clone() {
             Some((summary, call)) => {
                 let suggest_label = match &call {
-                    ToolCall::AddCard(_) => "SUGGEST ANOTHER CARD",
+                    ToolCall::AddCard(_) | ToolCall::SetCardTags(_) => "SUGGEST ANOTHER CARD",
                     ToolCall::AddDeck(_) => "SUGGEST ANOTHER ACTION",
                 };
                 self.history.push_continue_prompt(summary, suggest_label);
@@ -1853,8 +1964,50 @@ async fn execute_tool_call(db: &DbSession, call: &ToolCall) -> Result<String> {
             let Some(deck) = decks.iter().find(|deck| deck.name == args.deck_name) else {
                 return Err(anyhow!("Deck '{}' not found", args.deck_name));
             };
-            let _ = db.create_card(deck.id, &args.front, &args.back).await?;
+            let card_id = db.create_card(deck.id, &args.front, &args.back).await?;
+            for tag in &args.tags {
+                db.add_card_tag(card_id, &tag.key, &tag.value)
+                    .await
+                    .map_err(|err| {
+                        anyhow!(
+                            "Card added to '{}' but tagging failed ({}={}): {err:#}",
+                            args.deck_name,
+                            tag.key,
+                            tag.value
+                        )
+                    })?;
+            }
             Ok(format!("Card added to '{}'", args.deck_name))
+        }
+        ToolCall::SetCardTags(args) => {
+            let decks = db.list_decks().await?;
+            let Some(deck) = decks.iter().find(|deck| deck.name == args.deck_name) else {
+                return Err(anyhow!("Deck '{}' not found", args.deck_name));
+            };
+            let cards = db.list_cards_in_deck(deck.id).await?;
+            let Some(card) = cards.iter().find(|card| card.front == args.front) else {
+                return Err(anyhow!(
+                    "Card '{}' not found in deck '{}'",
+                    args.front,
+                    args.deck_name
+                ));
+            };
+            let mut keys: Vec<&str> = Vec::new();
+            for tag in &args.tags {
+                if !keys.contains(&tag.key.as_str()) {
+                    keys.push(tag.key.as_str());
+                }
+            }
+            for key in keys {
+                let values: Vec<String> = args
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.key == key)
+                    .map(|tag| tag.value.clone())
+                    .collect();
+                db.set_card_tags(card.id, key, &values).await?;
+            }
+            Ok(format!("Tags updated on '{}'", args.front))
         }
     }
 }
@@ -2040,8 +2193,11 @@ async fn migrate_connect_seed(temp_url: &str) -> Result<(DbSession, Uuid)> {
         .await
         .context("connect temp database")?;
     let deck_id = db.create_deck(DECK_NAME, Some(DECK_DESCRIPTION)).await?;
-    for (translit, english) in TAMIL_VOCAB {
-        db.create_card(deck_id, english, translit).await?;
+    for (translit, english, tags) in TAMIL_VOCAB {
+        let card_id = db.create_card(deck_id, english, translit).await?;
+        for (key, value) in tags {
+            db.add_card_tag(card_id, key, value).await?;
+        }
     }
     Ok((db, deck_id))
 }
@@ -2326,11 +2482,17 @@ mod tests {
             deck_name: "tamil-vocab".to_string(),
             front: "father".to_string(),
             back: "appā".to_string(),
+            tags: vec![TagValue {
+                key: "part_of_speech".to_string(),
+                value: "noun".to_string(),
+            }],
         });
         let fields = form_fields_for_call(&card_call);
         assert_eq!(fields[0].0, "Deck");
         assert_eq!(fields[1].0, "Front");
         assert_eq!(fields[2].0, "Back");
+        assert_eq!(fields[3].0, "Tags");
+        assert_eq!(fields[3].1, "part_of_speech=noun");
         let values: Vec<String> = fields.into_iter().map(|(_, value)| value).collect();
         assert_eq!(
             tool_call_from_fields(&card_call, &values),
@@ -2339,9 +2501,35 @@ mod tests {
 
         assert!(tool_call_from_fields(
             &card_call,
-            &["tamil-vocab".into(), "  ".into(), "appā".into()]
+            &[
+                "tamil-vocab".into(),
+                "  ".into(),
+                "appā".into(),
+                String::new()
+            ]
         )
         .is_err());
+        // Empty Tags field is allowed and yields no tags.
+        match tool_call_from_fields(
+            &card_call,
+            &[
+                "tamil-vocab".into(),
+                "father".into(),
+                "appā".into(),
+                String::new(),
+            ],
+        ) {
+            Ok(ToolCall::AddCard(args)) => assert!(args.tags.is_empty()),
+            other => panic!("expected add_card, got {other:?}"),
+        }
+        assert!(parse_tag_values("noun").is_err());
+        assert!(parse_tag_values("usage=").is_err());
+        assert_eq!(
+            parse_tag_values("usage=informal, part_of_speech = noun")
+                .expect("tags parse")
+                .len(),
+            2
+        );
         assert!(tool_call_from_fields(&deck_call, &["Fruits".into()]).is_err());
     }
 
@@ -2362,10 +2550,11 @@ mod tests {
             deck_name: "b-deck".to_string(),
             front: "father".to_string(),
             back: "appā".to_string(),
+            tags: Vec::new(),
         });
         let decks = vec!["a-deck".to_string(), "b-deck".to_string()];
         let fields = modify_fields_for_call(&card_call, &decks);
-        assert_eq!(fields.len(), 3);
+        assert_eq!(fields.len(), 4);
         assert_eq!(fields[0].label, "Deck");
         assert_eq!(deck_field_value(&fields[0]), "b-deck");
         match &fields[0].kind {
@@ -2389,6 +2578,7 @@ mod tests {
                 deck_name: "b-deck".to_string(),
                 front: "father".to_string(),
                 back: "appā".to_string(),
+                tags: Vec::new(),
             }
         });
         let fields = modify_fields_for_call(&ghost, &decks);

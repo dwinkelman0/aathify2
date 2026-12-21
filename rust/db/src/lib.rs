@@ -76,6 +76,28 @@ pub struct DeckCard {
     pub back: String,
 }
 
+/// One dynamic tag axis (e.g. `part_of_speech`, `usage`).
+#[derive(Debug, PartialEq, Clone)]
+pub struct TagKey {
+    pub name: String,
+    pub description: String,
+}
+
+/// One tag value, scoped to its key.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Tag {
+    pub id: Uuid,
+    pub key_name: String,
+    pub name: String,
+}
+
+/// One (key, value) pair carried by a card.
+#[derive(Debug, PartialEq, Clone)]
+pub struct CardTag {
+    pub key_name: String,
+    pub tag_name: String,
+}
+
 /// Due/total card counts plus the next future due time for one deck.
 #[derive(Debug, PartialEq, Clone)]
 pub struct DeckProgress {
@@ -337,6 +359,113 @@ impl DbSession {
     /// Review-status bucket counts and next future due time for one
     /// deck, under the named review profile (its `status_window_hours`
     /// sets the due-within / reviewed-within buckets in SQL).
+    /// Create (or update the description of) a tag key, returning its name.
+    pub async fn create_tag_key(&self, name: &str, description: &str) -> Result<String> {
+        let row = self
+            .client
+            .query_one("SELECT create_tag_key($1, $2)", &[&name, &description])
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// All tag keys, ordered by name.
+    pub async fn list_tag_keys(&self) -> Result<Vec<TagKey>> {
+        let rows = self
+            .client
+            .query("SELECT * FROM list_tag_keys()", &[])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| TagKey {
+                name: row.get(0),
+                description: row.get(1),
+            })
+            .collect())
+    }
+
+    /// Create a tag value under `key_name` if needed (idempotent),
+    /// returning its id.
+    pub async fn create_tag(&self, key_name: &str, name: &str) -> Result<Uuid> {
+        let row = self
+            .client
+            .query_one("SELECT create_tag($1, $2)", &[&key_name, &name])
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// All tag values, ordered by key then name.
+    pub async fn list_tags(&self) -> Result<Vec<Tag>> {
+        let rows = self.client.query("SELECT * FROM list_tags()", &[]).await?;
+        Ok(rows
+            .iter()
+            .map(|row| Tag {
+                id: row.get(0),
+                key_name: row.get(1),
+                name: row.get(2),
+            })
+            .collect())
+    }
+
+    /// All (key, value) tags on one card, ordered by key then value.
+    pub async fn list_card_tags(&self, card_id: Uuid) -> Result<Vec<CardTag>> {
+        let rows = self
+            .client
+            .query("SELECT * FROM list_card_tags($1)", &[&card_id])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| CardTag {
+                key_name: row.get(0),
+                tag_name: row.get(1),
+            })
+            .collect())
+    }
+
+    /// Replace one card's values for one key (creating tag rows as
+    /// needed); an empty slice clears that key only.
+    pub async fn set_card_tags(
+        &self,
+        card_id: Uuid,
+        key_name: &str,
+        tag_names: &[String],
+    ) -> Result<()> {
+        self.client
+            .execute(
+                "SELECT set_card_tags($1, $2, $3)",
+                &[&card_id, &key_name, &tag_names],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Add one tag value to a card under one key (idempotent).
+    pub async fn add_card_tag(&self, card_id: Uuid, key_name: &str, tag_name: &str) -> Result<()> {
+        self.client
+            .execute(
+                "SELECT add_card_tag($1, $2, $3)",
+                &[&card_id, &key_name, &tag_name],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Remove one tag value from a card under one key (link only; the
+    /// tag row itself stays).
+    pub async fn remove_card_tag(
+        &self,
+        card_id: Uuid,
+        key_name: &str,
+        tag_name: &str,
+    ) -> Result<()> {
+        self.client
+            .execute(
+                "SELECT remove_card_tag($1, $2, $3)",
+                &[&card_id, &key_name, &tag_name],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn deck_review_status(
         &self,
         deck_id: Uuid,

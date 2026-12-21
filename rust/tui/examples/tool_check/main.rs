@@ -144,6 +144,7 @@ async fn run_add_deck_case(config: &ProviderConfig) -> Result<bool, String> {
     let (text, first_batch, history) = drive_run(driver, |call| match &call.call {
         ToolCall::AddDeck(_) => CANNED_DECK_RESULT.to_string(),
         ToolCall::AddCard(_) => String::from("Card added (prototype)"),
+        ToolCall::SetCardTags(_) => String::from("Tags updated (prototype)"),
     })
     .await?;
     println!("add-deck final text: {text}");
@@ -186,6 +187,7 @@ async fn run_no_tool_case(config: &ProviderConfig) -> Result<bool, String> {
     let (text, batch, _) = drive_run(driver, |call| match &call.call {
         ToolCall::AddDeck(_) => CANNED_DECK_RESULT.to_string(),
         ToolCall::AddCard(_) => String::from("Card added (prototype)"),
+        ToolCall::SetCardTags(_) => String::from("Tags updated (prototype)"),
     })
     .await?;
     println!("no-tool text: {text}");

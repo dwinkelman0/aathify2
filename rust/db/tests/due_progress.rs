@@ -7,7 +7,7 @@
 
 use chrono::{Duration, Utc};
 use serde_json::json;
-use srs_db::{DbSession, ReviewInput};
+use srs_db::{CardTag, DbSession, ReviewInput};
 use uuid::Uuid;
 
 async fn connect() -> Option<DbSession> {
@@ -284,6 +284,92 @@ async fn plan_review_advances_from_the_card_state() {
         (easy.ease_after - 2.65).abs() < 1e-9,
         "Easy ease should be ~2.5 + 0.15: {easy:?}"
     );
+
+    db.delete_deck(deck).await.expect("cleanup delete_deck");
+}
+
+/// Dynamic tag axes: set replaces one key's values (multiple per key),
+/// clearing a key leaves other keys, add is idempotent, and the same
+/// value under a different key is a distinct tag row.
+#[tokio::test]
+#[ignore = "live Postgres required: set TEST_DATABASE_URL/DATABASE_URL and run with --ignored"]
+async fn card_tags_set_clear_and_add_idempotent() {
+    let Some(db) = connect().await else { return };
+
+    let deck = db
+        .create_deck(&format!("tags {}", Uuid::new_v4()), Some("live"))
+        .await
+        .expect("create_deck");
+    let card = db
+        .create_card(deck, "father", "appā")
+        .await
+        .expect("create_card");
+
+    db.set_card_tags(
+        card,
+        "part_of_speech",
+        &["noun".to_string(), "phrase".to_string()],
+    )
+    .await
+    .expect("set part_of_speech");
+    db.set_card_tags(card, "usage", &["informal".to_string()])
+        .await
+        .expect("set usage");
+
+    let tags = db.list_card_tags(card).await.expect("list_card_tags");
+    assert_eq!(
+        tags,
+        vec![
+            CardTag {
+                key_name: "part_of_speech".to_string(),
+                tag_name: "noun".to_string(),
+            },
+            CardTag {
+                key_name: "part_of_speech".to_string(),
+                tag_name: "phrase".to_string(),
+            },
+            CardTag {
+                key_name: "usage".to_string(),
+                tag_name: "informal".to_string(),
+            },
+        ]
+    );
+
+    // Clearing one key leaves the other key's values alone.
+    db.set_card_tags(card, "part_of_speech", &[])
+        .await
+        .expect("clear part_of_speech");
+    let tags = db.list_card_tags(card).await.expect("list after clear");
+    assert_eq!(
+        tags,
+        vec![CardTag {
+            key_name: "usage".to_string(),
+            tag_name: "informal".to_string(),
+        }]
+    );
+
+    // Duplicate adds are idempotent (one link, no error).
+    db.add_card_tag(card, "usage", "informal")
+        .await
+        .expect("add duplicate 1");
+    db.add_card_tag(card, "usage", "informal")
+        .await
+        .expect("add duplicate 2");
+    assert_eq!(db.list_card_tags(card).await.expect("list").len(), 1);
+
+    db.remove_card_tag(card, "usage", "informal")
+        .await
+        .expect("remove usage");
+    assert!(db.list_card_tags(card).await.expect("list").is_empty());
+
+    // Values are key-scoped: `noun` under `usage` is its own tag row,
+    // which the old global UNIQUE(name) would have rejected.
+    db.create_tag("usage", "noun")
+        .await
+        .expect("create_tag same value other key");
+
+    // Unknown keys are rejected by the FK.
+    assert!(db.add_card_tag(card, "no_such_key", "x").await.is_err());
 
     db.delete_deck(deck).await.expect("cleanup delete_deck");
 }
