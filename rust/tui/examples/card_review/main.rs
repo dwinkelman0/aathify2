@@ -243,7 +243,7 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char(' ') => self.push_next_card(),
+            KeyCode::Char(' ') | KeyCode::Enter => self.push_next_card(),
             KeyCode::Char('?') => self.enter_help(),
             KeyCode::Esc => self.enter_ask(),
             _ => {}
