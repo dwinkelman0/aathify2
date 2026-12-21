@@ -103,17 +103,56 @@ impl ChatHistory {
         }
     }
 
+    /// Remove the message with `id`, keeping scroll state sane: Bottom
+    /// (and the unresolved UpFromBottom placeholder, which re-resolves
+    /// from the tail at render) stay as they are; a Focused pin shifts
+    /// down when an earlier message goes, clamps to the last message
+    /// when it would fall off the end, and resets to Bottom when the
+    /// history empties. Returns false when no message has `id`.
+    pub fn remove_message(&mut self, id: MessageId) -> bool {
+        let Some(index) = self.messages.iter().position(|message| message.id == id) else {
+            return false;
+        };
+        self.messages.remove(index);
+        if let ScrollState::Focused(pinned) = self.scroll {
+            self.scroll = if self.messages.is_empty() {
+                ScrollState::Bottom
+            } else if pinned >= self.messages.len() {
+                ScrollState::Focused(self.messages.len() - 1)
+            } else if index < pinned {
+                ScrollState::Focused(pinned - 1)
+            } else {
+                ScrollState::Focused(pinned)
+            };
+        }
+        true
+    }
+
+    /// Finish the streaming message with `id`. An empty or
+    /// whitespace-only stream (a tool-call-only reply that streamed no
+    /// text) is removed entirely — an empty bubble is never persisted;
+    /// a non-empty stream finishes as an ordinary inactive message.
+    /// Returns false when no message with `id` is streaming-active.
     pub fn finish_streaming(&mut self, id: MessageId) -> bool {
-        if let Some(message) = self
+        let blank = self
             .messages
-            .iter_mut()
+            .iter()
             .find(|message| message.id == id && message.is_streaming_active())
-        {
-            message.finish_streaming();
-            self.scroll_to_bottom();
-            true
-        } else {
-            false
+            .map(|message| message.is_streaming_blank());
+        match blank {
+            None => false,
+            Some(true) => self.remove_message(id),
+            Some(false) => {
+                if let Some(message) = self
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.id == id && message.is_streaming_active())
+                {
+                    message.finish_streaming();
+                }
+                self.scroll_to_bottom();
+                true
+            }
         }
     }
 
@@ -534,7 +573,11 @@ mod tests {
         assert_eq!(stream_text(&history, first), "");
         assert!(!history.append_to_streaming(9999, "nope"));
 
+        // `first` never received text: finishing it removes it outright
+        // instead of leaving an empty bubble.
         assert!(history.finish_streaming(first));
+        assert!(history.messages.iter().all(|message| message.id != first));
+        assert_eq!(history.messages.len(), 2);
         assert!(!history.append_to_streaming(first, "late"));
         assert!(history.append_to_streaming(second, "!"));
         assert_eq!(stream_text(&history, second), "world!");
@@ -574,6 +617,75 @@ mod tests {
         let count = history.messages.len();
         assert!(!history.fail_streaming(9999, "ignored"));
         assert_eq!(history.messages.len(), count);
+    }
+
+    #[test]
+    fn finish_empty_streaming_removes_message() {
+        let mut history = ChatHistory::new([Message::new_assistant("hello".to_string())]);
+        let id = history.push_streaming_message();
+        assert_eq!(history.messages.len(), 2);
+
+        assert!(history.finish_streaming(id));
+        assert_eq!(history.messages.len(), 1);
+        assert!(!history.append_to_streaming(id, "late"));
+        assert!(!history.finish_streaming(id));
+    }
+
+    #[test]
+    fn finish_whitespace_only_streaming_removes_message() {
+        let mut history = ChatHistory::new(Vec::<Message>::new());
+        let id = history.push_streaming_message();
+        assert!(history.append_to_streaming(id, "  \n \t"));
+
+        assert!(history.finish_streaming(id));
+        assert!(history.messages.is_empty());
+        assert_eq!(history.scroll, ScrollState::Bottom);
+    }
+
+    #[test]
+    fn finish_nonempty_streaming_keeps_message_inactive() {
+        let mut history = ChatHistory::new(Vec::<Message>::new());
+        let id = history.push_streaming_message();
+        assert!(history.append_to_streaming(id, "hi"));
+        assert!(history.finish_streaming(id));
+
+        let kept = history
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .expect("non-empty stream stays");
+        assert!(kept.is_streaming());
+        assert!(!kept.is_streaming_active());
+        assert!(!history.append_to_streaming(id, "late"));
+    }
+
+    #[test]
+    fn fail_empty_streaming_removes_it_and_posts_info() {
+        let mut history = ChatHistory::new([Message::new_assistant("hello".to_string())]);
+        let id = history.push_streaming_message();
+
+        assert!(history.fail_streaming(id, "boom"));
+
+        assert!(history.messages.iter().all(|message| message.id != id));
+        assert_eq!(history.messages.len(), 2);
+        assert!(matches!(
+            history.messages.last().expect("error bubble").content,
+            crate::chat::message::MessageContent::Info(_)
+        ));
+    }
+
+    #[test]
+    fn remove_last_message_clamps_focused_scroll() {
+        let mut history = ChatHistory::new(ten_messages());
+        let id = history.push_streaming_message();
+        history.scroll = ScrollState::Focused(history.messages.len() - 1);
+
+        assert!(history.finish_streaming(id));
+        assert_eq!(
+            history.scroll,
+            ScrollState::Focused(history.messages.len() - 1)
+        );
+        assert!(!history.remove_message(id));
     }
 
     #[test]

@@ -1,27 +1,19 @@
-//! Typed tool calls and the prompting turn that intercepts them.
+//! Typed tool calls and the Rig stepping driver that intercepts them.
 //!
 //! A [`ToolCall`] is a harness operation the model asks to perform (add a
-//! deck, add a card) rather than text to display. [`run_turn`] streams one
-//! provider turn with the tool definitions attached and returns any tool
-//! call the model emitted as a typed [`ToolCall`]; executing it (in SQL, via
-//! `srs_db`) is a later slice.
+//! deck, add a card) rather than text to display. [`RigDriver`] steps a Rig
+//! `AgentRun` against the provider and pauses at each tool call, returning
+//! it typed as a [`PendingToolCall`]; executing it (in SQL, via `srs_db`)
+//! is the caller's decision, answered via
+//! [`RigDriver::provide_tool_results`].
 
 use std::{
-    collections::BTreeMap,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
 };
 
 use anyhow::{anyhow, Context};
-use async_openai::{
-    config::OpenAIConfig,
-    types::chat::{
-        ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestSystemMessageArgs,
-        ChatCompletionRequestUserMessageArgs, ChatCompletionTools, CreateChatCompletionRequestArgs,
-    },
-    Client,
-};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
@@ -206,19 +198,6 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
     ]
 }
 
-/// Convert [`tool_definitions`] into the typed tools the request builder
-/// takes, verifying each definition deserializes as a function tool.
-fn build_chat_tools() -> anyhow::Result<Vec<ChatCompletionTools>> {
-    tool_definitions()
-        .into_iter()
-        .map(|definition| {
-            serde_json::from_value(definition).context("tool definition is not a function tool")
-        })
-        .collect()
-}
-
-pub use async_openai::types::chat::ChatCompletionRequestMessage;
-
 /// Resolve the agent trace log path: `env_value` wins when set and
 /// non-empty (used as-is, relative paths included); otherwise the
 /// default `aathify-agent-trace.jsonl` inside `temp_dir`.
@@ -240,9 +219,9 @@ pub fn trace_log_path() -> PathBuf {
 
 /// Append one JSON trace line for a provider turn. Logging must never
 /// fail a turn: every IO/serialization error is silently ignored, and
-/// only the event payloads built in `stream_turn` (request messages,
-/// outcome text/tool calls, error strings) are ever written — never
-/// client config, headers, api key, or session id.
+/// only the event payloads built by [`RigDriver`] (request messages,
+/// outcome text) are ever written — never client config, headers,
+/// api key, or session id.
 fn log_trace(event: &serde_json::Value) {
     let Ok(mut line) = serde_json::to_string(event) else {
         return;
@@ -265,373 +244,6 @@ fn log_trace(event: &serde_json::Value) {
 pub struct PendingToolCall {
     pub id: String,
     pub call: ToolCall,
-}
-
-/// The result of one [`run_turn`]: the streamed assistant `text`
-/// (possibly empty when the model answered with tool calls instead;
-/// content emitted after the first tool call is truncated) and every
-/// typed entry in `tool_calls`, in emission order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TurnOutcome {
-    pub text: String,
-    pub tool_calls: Vec<PendingToolCall>,
-}
-
-/// A streamed tool call being reassembled from its deltas.
-struct AccumulatedToolCall {
-    id: Option<String>,
-    name: String,
-    arguments: String,
-}
-
-/// Accumulates one streamed turn: content deltas before the first tool
-/// delta are worth keeping (outcome text, forwarded to the sink);
-/// anything the model emits after the tool call within the same turn is
-/// truncated — neither forwarded nor accumulated — so the outcome text
-/// is exactly the pre-tool-call reply.
-#[derive(Default)]
-struct TurnAccumulator {
-    text: String,
-    tool_calls: BTreeMap<u32, AccumulatedToolCall>,
-    seen_tool_call: bool,
-}
-
-impl TurnAccumulator {
-    /// Append a content delta unless a tool call was already seen.
-    /// Returns the delta when kept (for forwarding to the sink), `None`
-    /// when truncated.
-    fn push_content<'a>(&mut self, delta: &'a str) -> Option<&'a str> {
-        if self.seen_tool_call {
-            return None;
-        }
-        self.text.push_str(delta);
-        Some(delta)
-    }
-
-    /// Accumulate one tool-call delta fragment at `index`: marks the
-    /// tool call as seen (truncating later content), replaces the id
-    /// when present, and appends name/arguments fragments.
-    fn push_tool_delta(
-        &mut self,
-        index: u32,
-        id: Option<&str>,
-        name: Option<&str>,
-        arguments: Option<&str>,
-    ) {
-        self.seen_tool_call = true;
-        let accumulated = self
-            .tool_calls
-            .entry(index)
-            .or_insert_with(|| AccumulatedToolCall {
-                id: None,
-                name: String::new(),
-                arguments: String::new(),
-            });
-        if let Some(id) = id {
-            accumulated.id = Some(id.to_string());
-        }
-        if let Some(name) = name {
-            accumulated.name.push_str(name);
-        }
-        if let Some(arguments) = arguments {
-            accumulated.arguments.push_str(arguments);
-        }
-    }
-}
-
-/// Run one streaming chat turn with the tool definitions attached and
-/// intercept any tool call the model emits.
-///
-/// Content deltas accumulate into `text` and are also handed to `sink`, one
-/// call per delta; tool-call deltas accumulate by index (id, function name,
-/// and the concatenated `arguments` fragments). At stream end, every
-/// accumulated call (in index order) is parsed via
-/// [`parse_function_call`] and returned as a [`PendingToolCall`] with
-/// its accumulated id; a parse failure on any call is an error. Content
-/// emitted after the first tool delta is truncated (see
-/// `TurnAccumulator`).
-pub async fn run_turn(
-    client: &Client<OpenAIConfig>,
-    model: &str,
-    system: &str,
-    user: &str,
-    sink: &mut dyn FnMut(&str),
-) -> anyhow::Result<TurnOutcome> {
-    let messages = vec![
-        ChatCompletionRequestSystemMessageArgs::default()
-            .content(system)
-            .build()
-            .context("failed to build system message")?
-            .into(),
-        ChatCompletionRequestUserMessageArgs::default()
-            .content(user)
-            .build()
-            .context("failed to build user message")?
-            .into(),
-    ];
-    run_turn_messages(client, model, messages, sink).await
-}
-
-/// Run one streaming turn over a fully-built message list (see
-/// [`ConversationState::messages_for_turn`]): content deltas go to
-/// `sink` exactly as in [`run_turn`]; a tool call in the reply is again
-/// returned typed in the outcome.
-pub async fn run_turn_messages(
-    client: &Client<OpenAIConfig>,
-    model: &str,
-    messages: Vec<ChatCompletionRequestMessage>,
-    sink: &mut dyn FnMut(&str),
-) -> anyhow::Result<TurnOutcome> {
-    stream_turn(client, model, messages, sink).await
-}
-
-/// Everything ever queued for (or sent to) the provider in one
-/// conversation. Chat completions is stateless, so every request resends
-/// the full history; `sent_count` tracks which prefix a completed turn
-/// has acknowledged, making the still-pending suffix
-/// (`history[sent_count..]`, see [`ConversationState::pending_count`])
-/// explicit: a failed turn leaves its queued messages pending for resend
-/// on the next request. Content is plain teaching text only — no
-/// timestamps, no ids — with the sole exception of the protocol-required
-/// `tool_call_id` correlation field on tool exchanges.
-#[derive(Debug, Clone, Default)]
-pub struct ConversationState {
-    history: Vec<ChatCompletionRequestMessage>,
-    sent_count: usize,
-}
-
-impl ConversationState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Queue one user message for the next request.
-    pub fn queue_user(&mut self, text: &str) {
-        let message = ChatCompletionRequestUserMessageArgs::default()
-            .content(text)
-            .build()
-            .expect("user message always builds");
-        self.history.push(message.into());
-    }
-
-    /// Queue a system-role note recording one studied card (front, back,
-    /// and the grade label) so later turns sense what studying looks
-    /// like. Plain text only: no card ids, no timestamps.
-    pub fn queue_studied_card(&mut self, front: &str, back: &str, rating_label: &str) {
-        self.queue_system_context(&format!(
-            "Studied card — front: \"{front}\", back: \"{back}\", grade: {rating_label}"
-        ));
-    }
-
-    /// Queue a free-form system-role context message.
-    pub fn queue_system_context(&mut self, text: &str) {
-        let message = ChatCompletionRequestSystemMessageArgs::default()
-            .content(text)
-            .build()
-            .expect("system message always builds");
-        self.history.push(message.into());
-    }
-
-    /// The full message list for one request: the per-turn `system`
-    /// prompt first, then the entire queued history (sent prefix and
-    /// pending suffix alike — the provider resends everything).
-    pub fn messages_for_turn(&self, system: String) -> Vec<ChatCompletionRequestMessage> {
-        let system_message = ChatCompletionRequestSystemMessageArgs::default()
-            .content(system)
-            .build()
-            .expect("system message always builds")
-            .into();
-        let mut messages = vec![system_message];
-        messages.extend(self.history.iter().cloned());
-        messages
-    }
-
-    /// How many queued messages no completed turn has acknowledged yet.
-    pub fn pending_count(&self) -> usize {
-        self.history.len() - self.sent_count
-    }
-
-    /// Mark the whole current history as sent. Call only after a turn
-    /// completes successfully.
-    pub fn mark_sent(&mut self) {
-        self.sent_count = self.history.len();
-    }
-
-    /// Record a completed plain assistant reply (skipped when empty, so
-    /// a bare tool-call turn leaves no empty bubble in the transcript).
-    pub fn record_assistant_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let message = ChatCompletionRequestAssistantMessageArgs::default()
-            .content(text)
-            .build()
-            .expect("assistant message always builds");
-        self.history.push(message.into());
-    }
-
-    /// Record one answered multi-call tool exchange: ONE assistant
-    /// message carrying every call (with the model's pre-tool-call
-    /// reply verbatim as content, or null when it had none), then one
-    /// tool message per call, in order. Each call's provider id is the
-    /// sole id exception to the no-ids rule, required by the protocol.
-    pub fn record_tool_exchange(
-        &mut self,
-        assistant_text: &str,
-        calls: &[(PendingToolCall, String)],
-    ) {
-        let assistant_content = if assistant_text.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!(assistant_text)
-        };
-        let mut values = vec![serde_json::json!({
-            "role": "assistant",
-            "content": assistant_content,
-            "tool_calls": calls.iter().map(|(pending, _)| serde_json::json!({
-                "id": pending.id,
-                "type": "function",
-                "function": {
-                    "name": pending.call.name(),
-                    "arguments": pending.call.arguments_json(),
-                },
-            })).collect::<Vec<_>>(),
-        })];
-        for (pending, result) in calls {
-            values.push(serde_json::json!({
-                "role": "tool",
-                "tool_call_id": pending.id,
-                "content": result,
-            }));
-        }
-        for value in values {
-            let message: ChatCompletionRequestMessage =
-                serde_json::from_value(value).expect("tool exchange message is a chat message");
-            self.history.push(message);
-        }
-    }
-}
-
-/// Stream one chat turn over `messages` with the tool definitions attached:
-/// content deltas accumulate into the outcome text and are handed to `sink`
-/// one call per delta (until the first tool delta truncates the rest),
-/// and every accumulated tool call is parsed and returned typed, in
-/// index order, with its id. A parse failure on any call is an error.
-async fn stream_turn(
-    client: &Client<OpenAIConfig>,
-    model: &str,
-    messages: Vec<ChatCompletionRequestMessage>,
-    sink: &mut dyn FnMut(&str),
-) -> anyhow::Result<TurnOutcome> {
-    log_trace(&serde_json::json!({
-        "event": "request",
-        "model": model,
-        "messages": serde_json::to_value(&messages).unwrap_or(serde_json::Value::Null),
-    }));
-    let result = stream_turn_inner(client, model, messages, sink).await;
-    match &result {
-        Ok(outcome) => {
-            let tool_calls = if outcome.tool_calls.is_empty() {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::Array(
-                    outcome
-                        .tool_calls
-                        .iter()
-                        .map(|pending| {
-                            serde_json::to_value(&pending.call).unwrap_or(serde_json::Value::Null)
-                        })
-                        .collect(),
-                )
-            };
-            log_trace(&serde_json::json!({
-                "event": "outcome",
-                "text": outcome.text,
-                "tool_calls": tool_calls,
-            }));
-        }
-        Err(err) => {
-            log_trace(&serde_json::json!({
-                "event": "error",
-                "error": format!("{err}"),
-            }));
-        }
-    }
-    result
-}
-
-async fn stream_turn_inner(
-    client: &Client<OpenAIConfig>,
-    model: &str,
-    messages: Vec<ChatCompletionRequestMessage>,
-    sink: &mut dyn FnMut(&str),
-) -> anyhow::Result<TurnOutcome> {
-    let request = CreateChatCompletionRequestArgs::default()
-        .model(model)
-        .messages(messages)
-        .tools(build_chat_tools()?)
-        .stream(true)
-        .build()
-        .context("failed to build chat completion request")?;
-    let mut stream = client
-        .chat()
-        .create_stream(request)
-        .await
-        .context("provider failed to start chat completion stream")?;
-
-    let mut accumulator = TurnAccumulator::default();
-    while let Some(chunk) = stream.next().await {
-        let response = chunk.context("provider chat completion stream failed")?;
-        let Some(choice) = response.choices.first() else {
-            continue;
-        };
-        if let Some(content) = &choice.delta.content {
-            let kept = accumulator.push_content(content);
-            if let Some(kept) = kept {
-                sink(kept);
-            }
-        }
-        if let Some(deltas) = &choice.delta.tool_calls {
-            for delta in deltas {
-                accumulator.push_tool_delta(
-                    delta.index,
-                    delta.id.as_deref(),
-                    delta
-                        .function
-                        .as_ref()
-                        .and_then(|function| function.name.as_deref()),
-                    delta
-                        .function
-                        .as_ref()
-                        .and_then(|function| function.arguments.as_deref()),
-                );
-            }
-        }
-    }
-    let TurnAccumulator {
-        text, tool_calls, ..
-    } = accumulator;
-
-    // Every accumulated call is surfaced in index order; a parse
-    // failure on any of them is an error.
-    let mut calls = Vec::new();
-    for first in tool_calls.into_values() {
-        let parsed = parse_function_call(&first.name, &first.arguments).with_context(|| {
-            format!(
-                "failed to parse tool call '{}' (id: {})",
-                first.name,
-                first.id.as_deref().unwrap_or("<none>")
-            )
-        })?;
-        calls.push(PendingToolCall {
-            id: first.id.unwrap_or_default(),
-            call: parsed,
-        });
-    }
-    Ok(TurnOutcome {
-        text,
-        tool_calls: calls,
-    })
 }
 
 /// Header the Go inference base requires on every request; the
@@ -674,17 +286,6 @@ impl ProviderConfig {
             model,
             session_id: build_session_id(),
         })
-    }
-
-    /// Build the provider client for this config, carrying the
-    /// `x-opencode-session` header with this config's stable session id.
-    pub fn build_client(&self) -> Client<OpenAIConfig> {
-        let config = OpenAIConfig::new()
-            .with_api_key(self.api_key.clone())
-            .with_api_base(self.base_url.clone())
-            .with_header(SESSION_HEADER, self.session_id.clone())
-            .expect("session header value is always a valid header value");
-        Client::with_config(config)
     }
 }
 
@@ -804,10 +405,9 @@ fn convert_rig_pending_calls(
         .collect()
 }
 
-/// Incremental-text gate for one Rig streamed turn, mirroring
-/// [`TurnAccumulator`]'s invariant: text fragments before the first
-/// tool-call part are kept (and forwarded); anything arriving after a
-/// tool-call part started is truncated.
+/// Incremental-text gate for one Rig streamed turn: text fragments before
+/// the first tool-call part are kept (and forwarded); anything arriving
+/// after a tool-call part started is truncated.
 #[derive(Default)]
 struct RigTextGate {
     text: String,
@@ -872,10 +472,10 @@ enum RigDriverState {
     Done,
 }
 
-/// Spike driver stepping a Rig `AgentRun` against the configured provider,
+/// Driver stepping a Rig `AgentRun` against the configured provider,
 /// pausing at tool calls so a UI (or a test harness) decides execution.
-/// Keeps [`run_turn`]/[`ConversationState`] untouched: migration is a later
-/// slice once this stepping proves out live.
+/// One driver instance is one whole user turn, including every tool
+/// round-trip and follow-up round inside the run.
 pub struct RigDriver {
     run: rig::run::AgentRun,
     model: rig::Model<rig::providers::openai::wire::Chat>,
@@ -887,7 +487,8 @@ impl RigDriver {
     /// Build a driver for one user prompt over `history` (Rig messages from
     /// a previous run's [`DriverEvent::Done`] history, or empty), with
     /// `system` as the preamble on every model call. The model-call budget
-    /// is 8, enough for tool round-trips within one user turn.
+    /// is 32, spanning the initial turn plus several tool/suggest rounds
+    /// inside the one run.
     pub fn new(
         config: &ProviderConfig,
         system: impl Into<String>,
@@ -896,7 +497,7 @@ impl RigDriver {
     ) -> Self {
         let run = rig::run::AgentRun::new(RigMessage::user(user_prompt.into()))
             .with_history(history)
-            .max_turns(8);
+            .max_turns(32);
         Self {
             run,
             model: build_rig_model(config),
@@ -1375,57 +976,6 @@ mod tests {
     }
 
     #[test]
-    fn accumulator_assembles_multiple_calls_and_truncates_between_them() {
-        let mut accumulator = TurnAccumulator::default();
-        assert_eq!(
-            accumulator.push_content("Adding both: "),
-            Some("Adding both: ")
-        );
-        accumulator.push_tool_delta(0, Some("call_1"), Some("add_card"), Some("{\"front\":"));
-        // Text between/after tool calls is discarded entirely.
-        assert_eq!(accumulator.push_content(" and also "), None);
-        accumulator.push_tool_delta(1, Some("call_2"), Some("add_card"), Some("{\"front\":"));
-        assert_eq!(accumulator.push_content("done"), None);
-        accumulator.push_tool_delta(0, None, None, Some("\"appa\"}"));
-        accumulator.push_tool_delta(1, None, None, Some("\"amma\"}"));
-
-        assert_eq!(accumulator.text, "Adding both: ");
-        let calls: Vec<&AccumulatedToolCall> = accumulator.tool_calls.values().collect();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].id.as_deref(), Some("call_1"));
-        assert_eq!(calls[0].name, "add_card");
-        assert_eq!(calls[0].arguments, "{\"front\":\"appa\"}");
-        assert_eq!(calls[1].id.as_deref(), Some("call_2"));
-        assert_eq!(calls[1].arguments, "{\"front\":\"amma\"}");
-    }
-
-    #[test]
-    fn accumulator_truncates_content_after_first_tool_delta() {
-        let mut accumulator = TurnAccumulator::default();
-        assert_eq!(accumulator.push_content("Father is "), Some("Father is "));
-        assert_eq!(accumulator.push_content("appa."), Some("appa."));
-
-        accumulator.push_tool_delta(0, Some("call_1"), Some("add_card"), Some("{\"front\":"));
-
-        // Content emitted after the tool call is discarded entirely:
-        // neither forwarded to the sink nor kept in the outcome text.
-        assert_eq!(accumulator.push_content(" repeated explanation"), None);
-        assert_eq!(accumulator.push_content(" more"), None);
-        assert_eq!(accumulator.text, "Father is appa.");
-
-        // Tool fragments assemble by index across deltas.
-        accumulator.push_tool_delta(0, None, None, Some("\"appa\"}"));
-        let first = accumulator
-            .tool_calls
-            .values()
-            .next()
-            .expect("assembled tool call");
-        assert_eq!(first.id.as_deref(), Some("call_1"));
-        assert_eq!(first.name, "add_card");
-        assert_eq!(first.arguments, "{\"front\":\"appa\"}");
-    }
-
-    #[test]
     fn rig_text_gate_truncates_text_after_tool_call() {
         let mut gate = RigTextGate::default();
         assert_eq!(gate.push_text("Adding: "), Some("Adding: "));
@@ -1433,140 +983,5 @@ mod tests {
         gate.mark_tool_call();
         assert_eq!(gate.push_text(" trailing"), None);
         assert_eq!(gate.text, "Adding: deck.");
-    }
-
-    fn message_shape(
-        messages: &[ChatCompletionRequestMessage],
-    ) -> Vec<(String, serde_json::Value)> {
-        messages
-            .iter()
-            .map(|message| {
-                let value = serde_json::to_value(message).expect("chat message serializes");
-                (
-                    value["role"].as_str().expect("role present").to_string(),
-                    value["content"].clone(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn conversation_queues_studied_and_user_in_order_with_sent_marking() {
-        let mut conversation = ConversationState::new();
-        conversation.queue_studied_card("hello", "vannakkam", "Good");
-        conversation.queue_user("How do you say father?");
-        assert_eq!(conversation.pending_count(), 2);
-
-        let messages = conversation.messages_for_turn("sys".to_string());
-        let shape = message_shape(&messages);
-        assert_eq!(shape.len(), 3, "system prompt plus the queued history");
-        assert_eq!(shape[0], ("system".to_string(), serde_json::json!("sys")));
-        // Exact studied-card note: front/back/grade, no ids or timestamps.
-        assert_eq!(
-            shape[1],
-            (
-                "system".to_string(),
-                serde_json::json!(
-                    "Studied card — front: \"hello\", back: \"vannakkam\", grade: Good"
-                )
-            )
-        );
-        assert_eq!(
-            shape[2],
-            (
-                "user".to_string(),
-                serde_json::json!("How do you say father?")
-            )
-        );
-
-        conversation.mark_sent();
-        assert_eq!(conversation.pending_count(), 0);
-        conversation.queue_user("and mother?");
-        assert_eq!(conversation.pending_count(), 1);
-        // Full history is resent regardless of sent marking.
-        assert_eq!(conversation.messages_for_turn("sys".to_string()).len(), 4);
-    }
-
-    #[test]
-    fn conversation_records_tool_exchange_with_verbatim_assistant_text() {
-        let mut conversation = ConversationState::new();
-        conversation.queue_user("add a deck and a card");
-        conversation.record_tool_exchange(
-            "Father is appa.",
-            &[
-                (
-                    PendingToolCall {
-                        id: "call_1".to_string(),
-                        call: add_deck(),
-                    },
-                    "Deck 'Fruits' created".to_string(),
-                ),
-                (
-                    PendingToolCall {
-                        id: "call_2".to_string(),
-                        call: add_card(),
-                    },
-                    "Card added to 'Fruits'".to_string(),
-                ),
-            ],
-        );
-        conversation.record_assistant_text("");
-        conversation.record_assistant_text("Done!");
-
-        let messages = conversation.messages_for_turn("sys".to_string());
-        let values: Vec<serde_json::Value> = messages
-            .iter()
-            .map(|message| serde_json::to_value(message).expect("serializes"))
-            .collect();
-        let roles: Vec<&str> = values
-            .iter()
-            .map(|value| value["role"].as_str().expect("role present"))
-            .collect();
-        assert_eq!(
-            roles,
-            ["system", "user", "assistant", "tool", "tool", "assistant"]
-        );
-        // One assistant message carries both calls; its content is the
-        // original pre-tool reply verbatim.
-        assert_eq!(values[2]["content"], "Father is appa.");
-        let calls = values[2]["tool_calls"].as_array().expect("two tool calls");
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0]["id"], "call_1");
-        assert_eq!(calls[0]["type"], "function");
-        assert_eq!(calls[0]["function"]["name"], "add_deck");
-        let arguments: serde_json::Value = serde_json::from_str(
-            calls[0]["function"]["arguments"]
-                .as_str()
-                .expect("arguments"),
-        )
-        .expect("arguments are JSON");
-        assert_eq!(arguments["name"], "Fruits");
-        assert_eq!(calls[1]["id"], "call_2");
-        assert_eq!(calls[1]["function"]["name"], "add_card");
-        // One tool result per call, in order.
-        assert_eq!(values[3]["tool_call_id"], "call_1");
-        assert_eq!(values[3]["content"], "Deck 'Fruits' created");
-        assert_eq!(values[4]["tool_call_id"], "call_2");
-        assert_eq!(values[4]["content"], "Card added to 'Fruits'");
-        assert_eq!(values[5]["content"], "Done!");
-
-        // An empty original reply records null assistant content.
-        let mut silent = ConversationState::new();
-        silent.record_tool_exchange(
-            "",
-            &[(
-                PendingToolCall {
-                    id: "call_3".to_string(),
-                    call: add_card(),
-                },
-                "Card added to 'Fruits'".to_string(),
-            )],
-        );
-        let silent_messages = silent.messages_for_turn("sys".to_string());
-        let silent_values: Vec<serde_json::Value> = silent_messages
-            .iter()
-            .map(|message| serde_json::to_value(message).expect("serializes"))
-            .collect();
-        assert_eq!(silent_values[1]["content"], serde_json::Value::Null);
     }
 }

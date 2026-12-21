@@ -45,8 +45,8 @@ use ratatui::{
 use serde_json::json;
 use srs_db::{DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::agent::{
-    AddCardArgs, AddDeckArgs, ChatCompletionRequestMessage, ConversationState, PendingToolCall,
-    PostActionChoice, ProposalChoice, ProposalOutcome, ProviderConfig, ToolCall, TurnOutcome,
+    AddCardArgs, AddDeckArgs, DriverEvent, PendingToolCall, PostActionChoice, ProposalChoice,
+    ProposalOutcome, ProviderConfig, RigDriver, RigMessage, ToolCall,
 };
 use srs_tui::chat::{
     card::{
@@ -58,6 +58,7 @@ use srs_tui::chat::{
     message::{Message, MessageId},
 };
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
@@ -190,11 +191,47 @@ enum Mode {
     PostApproval,
 }
 
+/// The UI's answer to one paused tool-call batch, sent back to the
+/// producer thread blocked on it: `Continue` records the results into
+/// the run history and abandons the run without another model call;
+/// `Provide` records them and resumes the run (streamed follow-up, then
+/// possibly the next batch). Each pair is `(call id, result text)`.
+enum BatchDecision {
+    Continue(Vec<(String, String)>),
+    Provide(Vec<(String, String)>),
+}
+
+impl BatchDecision {
+    /// The `(call id, result)` pairs recorded so far in an awaiting
+    /// proposal, drained for sending back to the producer.
+    fn from_results(results: &mut Vec<(PendingToolCall, String)>, provide: bool) -> BatchDecision {
+        let pairs = results
+            .drain(..)
+            .map(|(call, result)| (call.id, result))
+            .collect();
+        if provide {
+            BatchDecision::Provide(pairs)
+        } else {
+            BatchDecision::Continue(pairs)
+        }
+    }
+}
+
 /// One delta (or the end) of an agent turn, arriving from the producer
-/// thread that runs it.
+/// thread that runs it. At a tool-call batch the producer pauses until
+/// the UI answers on the batch's `reply` oneshot.
 enum AgentEvent {
     Text(String),
-    Done(TurnOutcome),
+    ToolCalls {
+        calls: Vec<PendingToolCall>,
+        reply: oneshot::Sender<BatchDecision>,
+    },
+    Done {
+        history: Vec<RigMessage>,
+    },
+    Abandoned {
+        history: Vec<RigMessage>,
+    },
     Error(String),
 }
 
@@ -209,35 +246,37 @@ struct PendingSubmit {
 
 /// A turn currently streaming into its bubble. `card_context` is the
 /// CardHelp card (front/back) the turn was built with, carried so a
-/// follow-up turn after a tool call can rebuild the same card context.
+/// follow-up round inside the same run can rebuild the same card
+/// context; `user_text` is the turn's prompt, restored into the agent
+/// history on error so it resends next turn (the Rig prompt itself
+/// carries it into `full_history` on success).
 struct AgentStream {
     id: MessageId,
     rx: Receiver<AgentEvent>,
     card_context: Option<(String, String)>,
+    user_text: String,
 }
 
 /// A proposal awaiting the user's decision, with everything needed to
-/// record its tool exchange at resolution and, for an approved call, to
-/// build a Suggest follow-up request afterwards.
+/// answer the producer's paused tool-call batch at resolution: the
+/// batch's `reply` oneshot is held (unsent) while proposals drain, and
+/// sent exactly once — `Continue` when every call was rejected/failed
+/// or the user picks Continue at the post-action prompt, `Provide` when
+/// the user picks Suggest (the run resumes in-thread).
 struct AwaitingProposal {
     /// Message id of the proposal bubble currently on screen.
     proposal_id: MessageId,
     /// The call currently being proposed.
     current: PendingToolCall,
-    /// Remaining calls from the same turn, proposed one at a time.
+    /// Remaining calls from the same batch, proposed one at a time.
     queue: VecDeque<PendingToolCall>,
-    /// (call, result) pairs resolved so far, recorded as one multi-call
-    /// tool exchange when the queue drains.
+    /// (call, result) pairs resolved so far in this batch.
     results: Vec<(PendingToolCall, String)>,
     /// Last approved/modified (summary, call), for the DONE prompt once
     /// the queue drains; `None` while nothing was approved.
     approved: Option<(String, ToolCall)>,
-    /// The original turn's pre-tool-call reply text, recorded verbatim
-    /// as the assistant message content of the tool exchange.
-    assistant_text: String,
-    /// CardHelp card context (front/back) to rebuild into a follow-up
-    /// turn's system prompt if Suggest is chosen.
-    card_context: Option<(String, String)>,
+    /// The paused producer's decision channel for this batch.
+    reply: Option<oneshot::Sender<BatchDecision>>,
 }
 
 struct App {
@@ -287,9 +326,11 @@ struct App {
     pending_submits: VecDeque<PendingSubmit>,
     /// The tool proposal currently awaiting YES/NO/MODIFY, if any.
     awaiting: Option<AwaitingProposal>,
-    /// Full conversation history sent to the provider: every request
-    /// resends it whole, plus per-turn system context.
-    conversation: ConversationState,
+    /// Multi-turn agent state as Rig messages: the session/deck/studied
+    /// system notes this UI pushes, plus each completed run's
+    /// `full_history` adopted wholesale on Done/Abandoned. (Named
+    /// `agent_history` because `history` is the chat-bubble history.)
+    agent_history: Vec<RigMessage>,
     /// MODIFY form fields while `EditingProposal` is active; empty in
     /// every other mode.
     edit_fields: Vec<ModifyField>,
@@ -576,21 +617,20 @@ impl App {
             agent_stream: None,
             pending_submits: VecDeque::new(),
             awaiting: None,
-            conversation: ConversationState::new(),
+            agent_history: Vec::new(),
             edit_fields: Vec::new(),
             edit_focus: 0,
         };
         app.refresh_decks();
-        // Session context snapshot, queued once before any turn (it
-        // stays pending until the first request sends it): all known
-        // decks plus the active deck's cards.
+        // Session context snapshot, pushed once before any turn: all
+        // known decks plus the active deck's cards.
         if let Some(active) = app.active_deck.clone() {
             let cards = app
                 .handle
                 .block_on(app.db.list_cards_in_deck(active.id))
                 .unwrap_or_default();
             let context = build_session_context(&app.decks, &active, &cards);
-            app.conversation.queue_system_context(&context);
+            app.agent_history.push(RigMessage::system(context));
         }
         app.push_next_card();
         app
@@ -784,8 +824,12 @@ impl App {
         if !self.history.grade_current_card(rating, plan.interval_after) {
             return;
         }
-        self.conversation
-            .queue_studied_card(&card.front, &card.back, rating.label());
+        self.agent_history.push(RigMessage::system(format!(
+            "Studied card — front: \"{}\", back: \"{}\", grade: {}",
+            card.front,
+            card.back,
+            rating.label()
+        )));
         self.mode = Mode::Waiting;
         self.refresh_status();
     }
@@ -854,7 +898,7 @@ impl App {
                 deck.name, deck.description
             ),
         };
-        self.conversation.queue_system_context(&note);
+        self.agent_history.push(RigMessage::system(note));
         if !self.push_next_card() {
             self.mode = Mode::Waiting;
         }
@@ -873,21 +917,21 @@ impl App {
         }
     }
 
-    /// Build the full provider request for one turn: fresh deck list,
-    /// rebuilt system prompt (active deck + deck list + optional card
-    /// context), then the entire conversation history.
-    fn turn_messages(
-        &mut self,
+    /// Build the per-turn system prompt: the active deck plus the
+    /// optional CardHelp card context. The conversation itself travels
+    /// as Rig history (`agent_history`), adopted from each run's
+    /// `full_history`.
+    fn turn_system_prompt(
+        &self,
         card_context: Option<&(String, String)>,
         recommend_next: bool,
-    ) -> Vec<ChatCompletionRequestMessage> {
+    ) -> String {
         let card = card_context.map(|(front, back)| Card {
             id: String::new(),
             front: Text::from(front.clone()),
             back: Text::from(back.clone()),
         });
-        let system = build_system_prompt(self.active_deck.as_ref(), card.as_ref(), recommend_next);
-        self.conversation.messages_for_turn(system)
+        build_system_prompt(self.active_deck.as_ref(), card.as_ref(), recommend_next)
     }
 
     fn submit_input(&mut self) {
@@ -909,7 +953,9 @@ impl App {
         };
         // While a turn streams or a proposal awaits, the input stays
         // visible but submits queue: the input clears now, the user bubble
-        // pushes only when the queued turn actually starts.
+        // pushes only when the queued turn actually starts. The prompt
+        // text itself is carried by the Rig run (its `full_history`
+        // adopts it on Done/Abandoned), never pushed here.
         if self.agent_busy() {
             self.pending_submits.push_back(PendingSubmit {
                 user_text: question,
@@ -917,14 +963,13 @@ impl App {
             });
             return;
         }
-        self.conversation.queue_user(&question);
         if self.mode == Mode::CardHelp {
-            self.ask_question_about_current_card(Text::from(question));
+            self.ask_question_about_current_card(Text::from(question.clone()));
         } else {
             self.history.submit_user_message(lines);
         }
-        let messages = self.turn_messages(card_context.as_ref(), false);
-        if !self.begin_agent_turn(messages, card_context) {
+        let system = self.turn_system_prompt(card_context.as_ref(), false);
+        if !self.begin_rig_turn(system, question, card_context) {
             self.start_next_pending();
         }
     }
@@ -947,68 +992,65 @@ impl App {
         self.agent_stream.is_some() || self.awaiting.is_some()
     }
 
-    /// Start one agent turn over a fully-built `messages` snapshot:
-    /// pushes the streaming bubble and spawns the producer thread. When
-    /// the provider is not configured, posts an info bubble instead and
-    /// returns false (the conversation stays pending for resend).
-    fn begin_agent_turn(
+    /// Start one Rig turn: pushes the streaming bubble and spawns
+    /// the producer thread owning a single `RigDriver` run for this
+    /// user prompt (all tool/suggest rounds inside it). When the
+    /// provider is not configured, posts an info bubble instead,
+    /// restores the prompt into `agent_history` for resend, and
+    /// returns false.
+    fn begin_rig_turn(
         &mut self,
-        messages: Vec<ChatCompletionRequestMessage>,
+        system: String,
+        user_text: String,
         card_context: Option<(String, String)>,
     ) -> bool {
         let config = match ProviderConfig::from_env() {
             Ok(config) => config,
             Err(message) => {
                 self.history.push_info_message(message);
+                self.agent_history.push(RigMessage::user(user_text));
                 return false;
             }
         };
-        self.start_agent_stream(config, messages, card_context)
+        self.spawn_rig_turn(config, system, user_text, card_context);
+        true
     }
 
-    /// Start the Suggest follow-up turn: the tool exchange was already
-    /// recorded in the conversation at approval time, so this only
-    /// rebuilds the request (fresh deck list, preserved card context)
-    /// and sends the full history. The input is visible again (`Ask`)
-    /// while it streams; submits queue.
-    fn begin_followup_turn(&mut self, card_context: Option<(String, String)>) {
-        self.mode = Mode::Ask;
-        let config = match ProviderConfig::from_env() {
-            Ok(config) => config,
-            Err(message) => {
-                self.history.push_info_message(message);
-                self.start_next_pending();
-                return;
-            }
-        };
-        let messages = self.turn_messages(card_context.as_ref(), true);
-        self.start_agent_stream(config, messages, card_context);
-    }
-
-    /// Push the streaming bubble and spawn the producer thread running
-    /// the turn over `messages` into it.
-    fn start_agent_stream(
+    /// Push the streaming bubble and spawn the producer thread. The
+    /// history snapshot is cloned here; the run's completed
+    /// `full_history` replaces `agent_history` wholesale on
+    /// Done/Abandoned.
+    fn spawn_rig_turn(
         &mut self,
         config: ProviderConfig,
-        messages: Vec<ChatCompletionRequestMessage>,
+        system: String,
+        user_text: String,
         card_context: Option<(String, String)>,
-    ) -> bool {
+    ) {
         let (tx, rx) = mpsc::channel();
-        spawn_agent_turn(config, messages, tx);
+        spawn_rig_turn_thread(
+            config,
+            system,
+            user_text.clone(),
+            self.agent_history.clone(),
+            tx,
+        );
         let id = self.history.push_streaming_message();
         self.agent_stream = Some(AgentStream {
             id,
             rx,
             card_context,
+            user_text,
         });
-        true
     }
 
-    /// Drain the streaming turn's channel into its bubble: text appends;
-    /// an error fails the bubble and frees the queue; done finishes it and
-    /// either opens the approval dialogue for its tool call (mode
-    /// `Approving`, selection defaulting to YES) or, for a plain answer,
-    /// returns to `Ask` and starts the next queued submit.
+    /// Drain the producer's channel into the streaming bubble: text
+    /// appends; a tool-call batch finishes the bubble and opens the
+    /// approval dialogue (the producer stays blocked on the batch's
+    /// reply oneshot — held in `awaiting` — until every proposal in it
+    /// resolves); Done/Adopted adopt the run's `full_history` into
+    /// `agent_history`; an error fails the bubble and restores the
+    /// turn's prompt into `agent_history` for resend.
     fn tick_agent(&mut self) {
         let Some(stream) = self.agent_stream.take() else {
             return;
@@ -1017,79 +1059,83 @@ impl App {
             id,
             rx,
             card_context,
+            user_text,
         } = stream;
-        let mut outcome: Option<TurnOutcome> = None;
-        let mut failure: Option<String> = None;
-        let mut disconnected = false;
         loop {
             match rx.try_recv() {
                 Ok(AgentEvent::Text(chunk)) => {
                     self.history.append_to_streaming(id, &chunk);
                 }
-                Ok(AgentEvent::Done(done)) => {
-                    outcome = Some(done);
-                    break;
+                Ok(AgentEvent::ToolCalls { calls, reply }) => {
+                    self.history.finish_streaming(id);
+                    let mut calls = calls.into_iter();
+                    let current = calls.next().expect("non-empty tool calls");
+                    let proposal_id = self.history.push_tool_proposal(current.call.clone());
+                    self.awaiting = Some(AwaitingProposal {
+                        proposal_id,
+                        current,
+                        queue: calls.collect(),
+                        results: Vec::new(),
+                        approved: None,
+                        reply: Some(reply),
+                    });
+                    self.agent_stream = Some(AgentStream {
+                        id,
+                        rx,
+                        card_context,
+                        user_text,
+                    });
+                    self.mode = Mode::Approving;
+                    return;
+                }
+                Ok(AgentEvent::Done { history }) => {
+                    self.agent_history = history;
+                    self.history.finish_streaming(id);
+                    self.awaiting = None;
+                    self.mode = Mode::Ask;
+                    self.start_next_pending();
+                    return;
+                }
+                Ok(AgentEvent::Abandoned { history }) => {
+                    self.agent_history = history;
+                    self.history.finish_streaming(id);
+                    self.awaiting = None;
+                    // The producer has released the run: only now may a
+                    // queued submit start its own run — unless the UI
+                    // already moved on to Review/Waiting via a Continue
+                    // choice, in which case the queue waits for Esc->Ask.
+                    if self.mode == Mode::Ask {
+                        self.start_next_pending();
+                    }
+                    return;
                 }
                 Ok(AgentEvent::Error(message)) => {
-                    failure = Some(message);
-                    break;
+                    self.history.fail_streaming(id, message);
+                    self.agent_history.push(RigMessage::user(user_text));
+                    self.awaiting = None;
+                    self.mode = Mode::Ask;
+                    self.start_next_pending();
+                    return;
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.agent_stream = Some(AgentStream {
+                        id,
+                        rx,
+                        card_context,
+                        user_text,
+                    });
+                    return;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
+                    self.history.finish_streaming(id);
+                    self.agent_history.push(RigMessage::user(user_text));
+                    self.awaiting = None;
+                    self.mode = Mode::Ask;
+                    self.start_next_pending();
+                    return;
                 }
             }
         }
-        if let Some(message) = failure {
-            self.history.fail_streaming(id, message);
-            self.awaiting = None;
-            self.mode = Mode::Ask;
-            self.start_next_pending();
-            return;
-        }
-        let Some(outcome) = outcome else {
-            if disconnected {
-                self.history.finish_streaming(id);
-                self.mode = Mode::Ask;
-                self.start_next_pending();
-            } else {
-                self.agent_stream = Some(AgentStream {
-                    id,
-                    rx,
-                    card_context,
-                });
-            }
-            return;
-        };
-        self.history.finish_streaming(id);
-        let TurnOutcome {
-            text: assistant_text,
-            tool_calls,
-        } = outcome;
-        if tool_calls.is_empty() {
-            self.conversation.record_assistant_text(&assistant_text);
-            self.conversation.mark_sent();
-            self.mode = Mode::Ask;
-            self.start_next_pending();
-            return;
-        }
-        // Propose the calls one at a time from the queue. Nothing is
-        // recorded or marked sent yet: the whole multi-call exchange is
-        // recorded when the queue drains at resolution time.
-        let mut calls = tool_calls.into_iter();
-        let current = calls.next().expect("non-empty tool calls");
-        let proposal_id = self.history.push_tool_proposal(current.call.clone());
-        self.awaiting = Some(AwaitingProposal {
-            proposal_id,
-            current,
-            queue: calls.collect(),
-            results: Vec::new(),
-            approved: None,
-            assistant_text,
-            card_context,
-        });
-        self.mode = Mode::Approving;
     }
 
     /// Start the oldest queued submit when the agent is idle: its user
@@ -1106,9 +1152,8 @@ impl App {
         while let Some(submit) = self.pending_submits.pop_front() {
             self.history
                 .submit_user_message(vec![Line::from(submit.user_text.clone())]);
-            self.conversation.queue_user(&submit.user_text);
-            let messages = self.turn_messages(submit.card_context.as_ref(), false);
-            if self.begin_agent_turn(messages, submit.card_context) {
+            let system = self.turn_system_prompt(submit.card_context.as_ref(), false);
+            if self.begin_rig_turn(system, submit.user_text, submit.card_context) {
                 return;
             }
         }
@@ -1173,10 +1218,10 @@ impl App {
     /// screen (approved/modified/failed/rejected): resolves its bubble
     /// with `outcome`, records `(call, result)` in the awaiting results,
     /// then either proposes the next queued call immediately (no DONE
-    /// prompt, no follow-up yet) or, with the queue drained, records the
-    /// whole multi-call exchange in the conversation and settles: DONE
-    /// post-action prompt when anything was approved, otherwise back to
-    /// Ask silently with the submit queue drained.
+    /// prompt yet) or, with the queue drained, settles: DONE
+    /// post-action prompt (batch reply held) when anything was
+    /// approved, otherwise the batch is answered `Continue` at once
+    /// and the producer's Abandoned event drains the submit queue.
     fn resolve_current_proposal(
         &mut self,
         mut awaiting: AwaitingProposal,
@@ -1198,8 +1243,6 @@ impl App {
             self.mode = Mode::Approving;
             return;
         }
-        self.conversation
-            .record_tool_exchange(&awaiting.assistant_text, &awaiting.results);
         match awaiting.approved.clone() {
             Some((summary, call)) => {
                 let suggest_label = match &call {
@@ -1211,9 +1254,18 @@ impl App {
                 self.mode = Mode::PostApproval;
             }
             None => {
+                // Nothing approved: answer the paused batch now. The
+                // producer records the results into the run history and
+                // abandons the run; its Abandoned event adopts that
+                // history, clears the stream, and only then drains the
+                // submit queue (no second producer can start early).
+                let mut awaiting = awaiting;
+                if let Some(reply) = awaiting.reply.take() {
+                    let decision = BatchDecision::from_results(&mut awaiting.results, false);
+                    let _ = reply.send(decision);
+                }
                 self.awaiting = None;
                 self.mode = Mode::Ask;
-                self.start_next_pending();
             }
         }
     }
@@ -1448,21 +1500,39 @@ impl App {
         }
     }
 
-    /// Act on the post-action prompt's `choice`: Continue silently
-    /// resumes review (next card, or Waiting for a completed deck) with
-    /// no agent follow-up; Suggest spawns the tool-result follow-up
-    /// turn with the awaiting context kept from the approved call.
+    /// Act on the post-action prompt's `choice`: Continue answers the
+    /// paused batch with `Continue` (the producer records the results
+    /// and abandons the run with no further model call; its Abandoned
+    /// event later adopts the history and clears the stream) and
+    /// silently resumes review. Suggest answers with `Provide` into a
+    /// fresh streaming bubble: the same producer/run streams the
+    /// follow-up (and may pause at a new batch) in-thread.
     fn activate_continue_prompt(&mut self, prompt_id: MessageId, choice: PostActionChoice) {
         self.history.resolve_continue_prompt(prompt_id, choice);
         match choice {
             PostActionChoice::ContinueReview => {
-                self.awaiting = None;
+                if let Some(mut awaiting) = self.awaiting.take() {
+                    if let Some(reply) = awaiting.reply.take() {
+                        let decision = BatchDecision::from_results(&mut awaiting.results, false);
+                        let _ = reply.send(decision);
+                    }
+                }
                 if !self.push_next_card() {
                     self.mode = Mode::Waiting;
                 }
             }
             PostActionChoice::SuggestAnother => match self.awaiting.take() {
-                Some(awaiting) => self.begin_followup_turn(awaiting.card_context),
+                Some(mut awaiting) => {
+                    let new_id = self.history.push_streaming_message();
+                    if let Some(stream) = &mut self.agent_stream {
+                        stream.id = new_id;
+                    }
+                    if let Some(reply) = awaiting.reply.take() {
+                        let decision = BatchDecision::from_results(&mut awaiting.results, true);
+                        let _ = reply.send(decision);
+                    }
+                    self.mode = Mode::Ask;
+                }
                 None => {
                     self.mode = Mode::Ask;
                     self.start_next_pending();
@@ -1675,44 +1745,96 @@ impl App {
     }
 }
 
-/// Spawn the producer thread for one agent turn over a fully-built
-/// `messages` snapshot: it builds a current-thread tokio runtime, runs
-/// the turn, streams content deltas as [`AgentEvent::Text`], and ends
-/// with `Done`/`Error`.
-fn spawn_agent_turn(
+/// Spawn the producer thread for one Rig run: it builds a
+/// current-thread tokio runtime and steps one `RigDriver` for the
+/// whole user turn. Text streams as [`AgentEvent::Text`]; at a
+/// tool-call batch it sends the batch with a reply oneshot and blocks
+/// until the UI answers — `Continue` records the results and abandons
+/// the run (no further model call), `Provide` records them and
+/// resumes streaming (a later batch pauses again the same way). Ends
+/// with `Done`, `Abandoned`, or `Error`, each carrying what the UI
+/// needs to adopt state.
+fn spawn_rig_turn_thread(
     config: ProviderConfig,
-    messages: Vec<ChatCompletionRequestMessage>,
+    system: String,
+    user_text: String,
+    history: Vec<RigMessage>,
     tx: Sender<AgentEvent>,
 ) {
     std::thread::spawn(move || {
-        let outcome = match tokio::runtime::Builder::new_current_thread()
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            Ok(runtime) => {
-                let sink_tx = tx.clone();
-                runtime.block_on(async move {
-                    let client = config.build_client();
-                    let mut sink = |chunk: &str| {
-                        let _ = sink_tx.send(AgentEvent::Text(chunk.to_string()));
-                    };
-                    srs_tui::agent::run_turn_messages(&client, &config.model, messages, &mut sink)
-                        .await
-                })
-            }
-            Err(err) => Err(anyhow::Error::new(err)),
-        };
-        match outcome {
-            Ok(outcome) => {
-                let _ = tx.send(AgentEvent::Done(outcome));
-            }
+            Ok(runtime) => runtime,
             Err(err) => {
                 let _ = tx.send(AgentEvent::Error(format!(
                     "Provider error: {}",
-                    truncate_error(&err)
+                    truncate_error(&anyhow::Error::new(err))
                 )));
+                return;
             }
-        }
+        };
+        runtime.block_on(async move {
+            let mut driver = RigDriver::new(&config, system, history, user_text);
+            loop {
+                let event = match driver.next_event().await {
+                    Ok(event) => event,
+                    Err(err) => {
+                        let _ = tx.send(AgentEvent::Error(format!(
+                            "Provider error: {}",
+                            truncate_error(&err)
+                        )));
+                        return;
+                    }
+                };
+                match event {
+                    DriverEvent::Text(text) => {
+                        let _ = tx.send(AgentEvent::Text(text));
+                    }
+                    DriverEvent::ToolCalls(calls) => {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        if tx
+                            .send(AgentEvent::ToolCalls {
+                                calls,
+                                reply: reply_tx,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        match reply_rx.await {
+                            Ok(BatchDecision::Continue(results)) => {
+                                let _ = driver.provide_tool_results(results);
+                                let _ = tx.send(AgentEvent::Abandoned {
+                                    history: driver.history(),
+                                });
+                                return;
+                            }
+                            Ok(BatchDecision::Provide(results)) => {
+                                if let Err(err) = driver.provide_tool_results(results) {
+                                    let _ = tx.send(AgentEvent::Error(format!(
+                                        "Provider error: {}",
+                                        truncate_error(&err)
+                                    )));
+                                    return;
+                                }
+                            }
+                            Err(_) => {
+                                let _ = tx.send(AgentEvent::Abandoned {
+                                    history: driver.history(),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    DriverEvent::Done { history, .. } => {
+                        let _ = tx.send(AgentEvent::Done { history });
+                        return;
+                    }
+                }
+            }
+        });
     });
 }
 
@@ -2077,6 +2199,11 @@ mod tests {
             "{with_deck}"
         );
         assert!(with_deck.contains("Do not flatter"), "{with_deck}");
+        assert!(
+            with_deck.contains("permission before proposing a deck change"),
+            "{with_deck}"
+        );
+        assert!(with_deck.contains("does not execute it"), "{with_deck}");
         // The deck list lives in the queued session context, not here.
         assert!(!with_deck.contains("Known decks:"), "{with_deck}");
         assert!(!with_deck.contains("recommend another card"));
@@ -2102,7 +2229,14 @@ mod tests {
         // Suggest follow-ups get the strong directive: prefer one card,
         // occasionally a small batch of 2-3, as tool calls.
         let recommend = build_system_prompt(Some(&deck), None, true);
-        assert!(recommend.contains("recommend another card"), "{recommend}");
+        assert!(
+            recommend.contains("clicked \"suggest another card\""),
+            "{recommend}"
+        );
+        assert!(
+            recommend.contains("does not execute anything"),
+            "{recommend}"
+        );
         assert!(
             recommend.contains("Prefer a single add_card proposal"),
             "{recommend}"

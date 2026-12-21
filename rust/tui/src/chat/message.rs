@@ -210,6 +210,15 @@ impl Message {
         matches!(self.content, MessageContent::Streaming { active: true, .. })
     }
 
+    /// Whether this message is a streaming bubble whose text so far is
+    /// empty or whitespace-only (no appends, or only blank chunks).
+    /// [`ChatHistory`](super::chat_history::ChatHistory) removes such
+    /// messages on finish instead of leaving an empty bubble behind.
+    pub fn is_streaming_blank(&self) -> bool {
+        matches!(&self.content, MessageContent::Streaming { text, .. }
+            if text.lines.iter().all(|line| line.to_string().trim().is_empty()))
+    }
+
     /// Appends `chunk` to the streaming text, starting a new line at each
     /// `\n`. Returns false when this message is not streaming.
     pub fn append_streaming(&mut self, chunk: &str) -> bool {
