@@ -68,6 +68,14 @@ pub struct Deck {
     pub description: String,
 }
 
+/// One card row of a deck, for session-context snapshots.
+#[derive(Debug, PartialEq, Clone)]
+pub struct DeckCard {
+    pub id: Uuid,
+    pub front: String,
+    pub back: String,
+}
+
 /// Due/total card counts plus the next future due time for one deck.
 #[derive(Debug, PartialEq, Clone)]
 pub struct DeckProgress {
@@ -293,6 +301,22 @@ impl DbSession {
                 id: row.get(0),
                 name: row.get(1),
                 description: row.get(2),
+            })
+            .collect())
+    }
+
+    /// All cards in one deck, ordered by front.
+    pub async fn list_cards_in_deck(&self, deck_id: Uuid) -> Result<Vec<DeckCard>> {
+        let rows = self
+            .client
+            .query("SELECT * FROM list_cards_in_deck($1)", &[&deck_id])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| DeckCard {
+                id: row.get(0),
+                front: row.get(1),
+                back: row.get(2),
             })
             .collect())
     }

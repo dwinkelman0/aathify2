@@ -69,9 +69,14 @@ impl Default for ReviewTiming {
     }
 }
 
-/// Red: a next review due soon (under an hour) — also the "due now" chip
-/// color on the deck status line.
+/// Red: the "due now" chip color on the deck status line (overdue
+/// cards). NOT used for sub-hour next-review intervals — a scheduled
+/// learning step is not alarming; see [`NEUTRAL_COLOR`].
 pub const SOON_COLOR: Color = Color::LightRed;
+/// Neutral gray: a next review under an hour out (a learning step such
+/// as 1m/10m, scheduled — not overdue). Used as fg on the dark card
+/// bubble and as bg (with black fg) for the "next card due in …" chip.
+pub const NEUTRAL_COLOR: Color = Color::Gray;
 /// Yellow: a next review later today (at most [`NEXT_REVIEW_SOON_WINDOW`])
 /// — also the "due within 6h" chip color.
 pub const TODAY_COLOR: Color = Color::LightYellow;
@@ -79,14 +84,14 @@ pub const TODAY_COLOR: Color = Color::LightYellow;
 /// chip color, closing the same red/yellow/green scheme.
 pub const LATER_COLOR: Color = Color::LightGreen;
 
-/// Color for a next-review interval, by the shared time thresholds: red
-/// under an hour (soon), yellow at most [`NEXT_REVIEW_SOON_WINDOW`] (later
-/// today, the same window passed to `deck_review_status`), green beyond
-/// (next day+).
+/// Color for a next-review interval, by the shared time thresholds:
+/// neutral gray under an hour (a scheduled learning step, not overdue),
+/// yellow at most [`NEXT_REVIEW_SOON_WINDOW`] (later today, the same
+/// window passed to `deck_review_status`), green beyond (next day+).
 pub fn next_review_color(interval_days: f64) -> Color {
     let minutes = interval_days * 1440.0;
     if minutes < 60.0 {
-        SOON_COLOR
+        NEUTRAL_COLOR
     } else if minutes <= NEXT_REVIEW_SOON_WINDOW.as_secs() as f64 / 60.0 {
         TODAY_COLOR
     } else {
@@ -164,8 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn next_review_color_marks_soon_today_later() {
-        assert_eq!(next_review_color(59.0 / 1440.0), SOON_COLOR);
+    fn next_review_color_marks_neutral_today_later() {
+        // Sub-hour is a scheduled learning step: neutral, never the
+        // overdue red reserved for the "due now" chip.
+        assert_eq!(next_review_color(59.0 / 1440.0), NEUTRAL_COLOR);
+        assert_ne!(next_review_color(59.0 / 1440.0), SOON_COLOR);
         assert_eq!(next_review_color(60.0 / 1440.0), TODAY_COLOR);
         assert_eq!(next_review_color(0.25), TODAY_COLOR);
         assert_eq!(next_review_color(6.0 / 24.0), TODAY_COLOR);

@@ -43,10 +43,10 @@ use ratatui::{
     Frame, Terminal,
 };
 use serde_json::json;
-use srs_db::{DbSession, Deck, DeckReviewStatus, DueCard, ReviewInput};
+use srs_db::{DbSession, Deck, DeckCard, DeckReviewStatus, DueCard, ReviewInput};
 use srs_tui::agent::{
-    AddCardArgs, AddDeckArgs, PostActionChoice, ProposalChoice, ProposalOutcome, ProviderConfig,
-    ToolCall, TurnOutcome,
+    AddCardArgs, AddDeckArgs, ChatCompletionRequestMessage, ConversationState, PendingToolCall,
+    PostActionChoice, ProposalChoice, ProposalOutcome, ProviderConfig, ToolCall, TurnOutcome,
 };
 use srs_tui::chat::{
     card::{
@@ -68,44 +68,80 @@ const GUIDE_REVIEW: &str = "1 AGAIN · 2 HARD · 3 GOOD · 4 EASY · ? help · E
 const GUIDE_WAITING: &str = "SPACE next · 1 AGAIN · 2 HARD · 3 GOOD · 4 EASY · ? help · ESC exit";
 const GUIDE_APPROVING: &str = "←/→ choose · Enter select · Y YES · N NO · M MODIFY";
 const GUIDE_POST_APPROVAL: &str = "←/→ choose · Enter select · C continue · S suggest another";
+const GUIDE_EDITING: &str = "Tab/↑↓ field · ←→/↑↓ deck · Enter submit · Esc back";
 
-/// Build the system prompt for one agent turn. The base text tells the
-/// model it may propose deck actions with its tools, with every action
-/// awaiting the user's approval; an active deck pins word/language
-/// questions and new flashcards to that existing deck, and a current
-/// card (CardHelp) adds its front/back as context.
-fn build_system_prompt(active_deck: Option<&Deck>, card: Option<&Card>) -> String {
-    let mut prompt = "You are Aathify's study assistant. You may suggest \
-        deck actions with the available tools; the user approves every \
-        action before it runs."
-        .to_string();
+/// System-prompt segments, kept as plain text files so the wording can
+/// be read and tweaked without digging through code. `include_str!`
+/// paths are relative to this file (`examples/card_review/`).
+const SYSTEM_BASE: &str = include_str!("../../prompts/system_base.txt");
+const ACTIVE_DECK_SEGMENT: &str = include_str!("../../prompts/active_deck.txt");
+const CARD_CONTEXT_SEGMENT: &str = include_str!("../../prompts/card_context.txt");
+const SUGGEST_NEXT_SEGMENT: &str = include_str!("../../prompts/suggest_next.txt");
+const LATIN_ONLY_SEGMENT: &str = include_str!("../../prompts/latin_only.txt");
+
+/// Build the per-turn system prompt from the text-file segments: the
+/// base (direct, no-flattery style), the active-deck pinning (deck
+/// list and cards themselves travel in the queued session context, not
+/// repeated here), an optional CardHelp card, the Suggest directive,
+/// and the Latin-only output rule.
+fn build_system_prompt(
+    active_deck: Option<&Deck>,
+    card: Option<&Card>,
+    recommend_next: bool,
+) -> String {
+    let mut prompt = SYSTEM_BASE.trim().to_string();
     if let Some(deck) = active_deck {
-        prompt.push_str(&format!(
-            " The user is currently studying the deck \"{}\" — {}. Treat \
-             this as the active deck: questions about words or language \
-             relate to this deck's subject, and when the user asks to \
-             create a flashcard, propose add_card with deck_name=\"{}\" \
-             into this existing deck instead of asking which language or \
-             deck, or proposing a new deck, unless the user explicitly \
-             asks for a new deck.",
-            deck.name, deck.description, deck.name
-        ));
+        prompt.push(' ');
+        prompt.push_str(
+            &ACTIVE_DECK_SEGMENT
+                .trim()
+                .replace("{deck_name}", &deck.name)
+                .replace("{deck_description}", &deck.description),
+        );
     }
     if let Some(card) = card {
-        prompt.push_str(&format!(
-            " The user is asking about the current card: front \"{}\", \
-             back \"{}\".",
-            card.front.to_string(),
-            card.back.to_string()
-        ));
+        prompt.push(' ');
+        prompt.push_str(
+            &CARD_CONTEXT_SEGMENT
+                .trim()
+                .replace("{front}", &card.front.to_string())
+                .replace("{back}", &card.back.to_string()),
+        );
     }
-    prompt.push_str(
-        " Respond using Latin characters only (this TUI renders native \
-         scripts poorly): never output Tamil, CJK, emoji, or other \
-         non-Latin script — use transliteration instead (e.g. appa, \
-         tantai). This applies to tool-call arguments too.",
-    );
+    if recommend_next {
+        prompt.push(' ');
+        prompt.push_str(SUGGEST_NEXT_SEGMENT.trim());
+    }
+    prompt.push(' ');
+    prompt.push_str(LATIN_ONLY_SEGMENT.trim());
     prompt
+}
+
+/// The cards-in-a-deck section shared by the session snapshot and the
+/// deck-switch note: one `front "…" / back "…"` line per card.
+fn cards_section(cards: &[DeckCard]) -> String {
+    if cards.is_empty() {
+        return "- (no cards yet)".to_string();
+    }
+    cards
+        .iter()
+        .map(|card| format!("- front \"{}\" / back \"{}\"", card.front, card.back))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The full session-start context snapshot queued once before the first
+/// turn: every deck with its description, the active deck, and all
+/// cards in the active deck. Plain text only — no ids or timestamps.
+fn build_session_context(decks: &[Deck], active: &Deck, cards: &[DeckCard]) -> String {
+    let mut context = String::from("Session context:\nDecks:\n");
+    for deck in decks {
+        context.push_str(&format!("- {}: {}\n", deck.name, deck.description));
+    }
+    context.push_str(&format!("Active deck: {}\n", active.name));
+    context.push_str("Cards in the active deck:\n");
+    context.push_str(&cards_section(cards));
+    context
 }
 
 const HELP_TEXT: &str = "Help: 1-4 grade the card · Space shows the next card · \
@@ -114,7 +150,10 @@ const HELP_TEXT: &str = "Help: 1-4 grade the card · Space shows the next card �
 const ASK_TEXT: &str = "Ask about your Tamil cards below. Press '/' to pick a deck.";
 
 const DECK_NAME: &str = "tamil-vocab";
-const DECK_DESCRIPTION: &str = "Tamil vocabulary — transliterations to recall for English glosses.";
+const DECK_DESCRIPTION: &str = "Everyday spoken Tamil (kotuntamil) tuned to the Madurai \
+    dialect: greetings, family, and daily conversation. Learning goal: \
+    handle ordinary conversations in Madurai Tamil. Cards are English \
+    front, transliteration back.";
 
 /// Seed pairs (transliteration, english gloss) for the demo deck. Fronts are
 /// single-line ASCII English glosses to recall, backs are ASCII
@@ -159,40 +198,46 @@ enum AgentEvent {
     Error(String),
 }
 
-/// The system/user pair of a turn, kept so its follow-up round (after a
-/// proposal resolves) replays the same conversation opening.
-#[derive(Debug, Clone)]
-struct AgentCtx {
-    system: String,
-    user: String,
-    /// The original turn's pre-tool-call reply text, carried into a
-    /// follow-up turn's assistant message so the model does not repeat
-    /// itself. Empty for a plain turn.
-    assistant_text: String,
+/// A queued Ask/CardHelp submit: the typed text plus, for CardHelp, the
+/// current card's front/back as plain context for rebuilding the system
+/// prompt when the turn eventually starts. No system prompt is stored —
+/// it is rebuilt fresh (with the then-current deck list) at turn start.
+struct PendingSubmit {
+    user_text: String,
+    card_context: Option<(String, String)>,
 }
 
-/// A turn currently streaming into its bubble.
+/// A turn currently streaming into its bubble. `card_context` is the
+/// CardHelp card (front/back) the turn was built with, carried so a
+/// follow-up turn after a tool call can rebuild the same card context.
 struct AgentStream {
     id: MessageId,
     rx: Receiver<AgentEvent>,
-    ctx: AgentCtx,
+    card_context: Option<(String, String)>,
 }
 
-/// A proposal awaiting the user's decision, with everything its follow-up
-/// round needs once it resolves.
+/// A proposal awaiting the user's decision, with everything needed to
+/// record its tool exchange at resolution and, for an approved call, to
+/// build a Suggest follow-up request afterwards.
 struct AwaitingProposal {
+    /// Message id of the proposal bubble currently on screen.
     proposal_id: MessageId,
-    tool_call_id: String,
-    call: ToolCall,
-    system: String,
-    user: String,
-    /// Tool result summary of the approved execution, kept while the
-    /// post-action prompt decides whether a follow-up turn reports it.
-    /// Empty until the call runs successfully.
-    tool_result: String,
-    /// The original turn's pre-tool-call reply text, for the follow-up
-    /// turn's assistant message if Suggest is chosen.
+    /// The call currently being proposed.
+    current: PendingToolCall,
+    /// Remaining calls from the same turn, proposed one at a time.
+    queue: VecDeque<PendingToolCall>,
+    /// (call, result) pairs resolved so far, recorded as one multi-call
+    /// tool exchange when the queue drains.
+    results: Vec<(PendingToolCall, String)>,
+    /// Last approved/modified (summary, call), for the DONE prompt once
+    /// the queue drains; `None` while nothing was approved.
+    approved: Option<(String, ToolCall)>,
+    /// The original turn's pre-tool-call reply text, recorded verbatim
+    /// as the assistant message content of the tool exchange.
     assistant_text: String,
+    /// CardHelp card context (front/back) to rebuild into a follow-up
+    /// turn's system prompt if Suggest is chosen.
+    card_context: Option<(String, String)>,
 }
 
 struct App {
@@ -237,11 +282,162 @@ struct App {
     /// The agent turn currently streaming into its bubble, if any.
     agent_stream: Option<AgentStream>,
     /// Ask/CardHelp submits typed while a turn streams or a proposal
-    /// awaits: `(system, user)` pairs whose user bubble only pushes when
-    /// their turn actually starts.
-    pending_submits: VecDeque<AgentCtx>,
+    /// awaits; their user bubbles (and conversation queueing) happen
+    /// only when their turn actually starts.
+    pending_submits: VecDeque<PendingSubmit>,
     /// The tool proposal currently awaiting YES/NO/MODIFY, if any.
     awaiting: Option<AwaitingProposal>,
+    /// Full conversation history sent to the provider: every request
+    /// resends it whole, plus per-turn system context.
+    conversation: ConversationState,
+    /// MODIFY form fields while `EditingProposal` is active; empty in
+    /// every other mode.
+    edit_fields: Vec<ModifyField>,
+    /// Which edit field has keyboard focus.
+    edit_focus: usize,
+}
+
+/// The MODIFY form's fields for a proposed call: (label, current value)
+/// per editable argument, in display order.
+fn form_fields_for_call(call: &ToolCall) -> Vec<(String, String)> {
+    match call {
+        ToolCall::AddDeck(args) => vec![
+            ("Name".to_string(), args.name.clone()),
+            ("Description".to_string(), args.description.clone()),
+        ],
+        ToolCall::AddCard(args) => vec![
+            ("Deck".to_string(), args.deck_name.clone()),
+            ("Front".to_string(), args.front.clone()),
+            ("Back".to_string(), args.back.clone()),
+        ],
+    }
+}
+
+/// One MODIFY form field: either free text or a select over a fixed
+/// option list (the AddCard deck, which must name an existing deck).
+#[derive(Debug, Clone)]
+enum ModifyFieldKind {
+    Text(ChatInput),
+    Select { options: Vec<String>, index: usize },
+}
+
+#[derive(Debug, Clone)]
+struct ModifyField {
+    label: String,
+    kind: ModifyFieldKind,
+}
+
+impl ModifyField {
+    fn text_field(label: &str, value: &str) -> Self {
+        let mut input = ChatInput::default();
+        input.set_text(value);
+        Self {
+            label: label.to_string(),
+            kind: ModifyFieldKind::Text(input),
+        }
+    }
+
+    /// The field's current value: the typed text, or the selected option.
+    fn value(&self) -> String {
+        match &self.kind {
+            ModifyFieldKind::Text(input) => input.text(),
+            ModifyFieldKind::Select { options, index } => {
+                options.get(*index).cloned().unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// Current value of a form field (see [`ModifyField::value`]).
+fn modify_field_value(field: &ModifyField) -> String {
+    field.value()
+}
+
+/// Current deck of the AddCard form's deck select — the same value
+/// extraction as [`modify_field_value`], named for the deck field.
+fn deck_field_value(field: &ModifyField) -> String {
+    field.value()
+}
+
+/// Every form field's current value, in display order, for submit.
+fn field_values(fields: &[ModifyField]) -> Vec<String> {
+    fields.iter().map(modify_field_value).collect()
+}
+
+/// Advance a select index by `delta`, wrapping around both ends.
+/// An empty option list stays at 0.
+fn cycle_deck_index(index: usize, delta: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (index as i32 + delta).rem_euclid(len as i32) as usize
+}
+
+/// Build the MODIFY form fields for a proposed call. The AddCard deck
+/// is a select over the existing `deck_names`: a proposed deck that is
+/// not among them is prepended and preselected, preserving its value
+/// (execution still fails deck-not-found downstream, as before) instead
+/// of silently switching decks.
+fn modify_fields_for_call(call: &ToolCall, deck_names: &[String]) -> Vec<ModifyField> {
+    let pairs = form_fields_for_call(call);
+    match call {
+        ToolCall::AddDeck(_) => pairs
+            .into_iter()
+            .map(|(label, value)| ModifyField::text_field(&label, &value))
+            .collect(),
+        ToolCall::AddCard(args) => {
+            let mut options = deck_names.to_vec();
+            if !args.deck_name.is_empty() && !options.contains(&args.deck_name) {
+                options.insert(0, args.deck_name.clone());
+            }
+            if options.is_empty() {
+                options.push(args.deck_name.clone());
+            }
+            let index = options
+                .iter()
+                .position(|name| name == &args.deck_name)
+                .unwrap_or(0);
+            let mut fields = vec![ModifyField {
+                label: "Deck".to_string(),
+                kind: ModifyFieldKind::Select { options, index },
+            }];
+            for (label, value) in pairs.into_iter().skip(1) {
+                fields.push(ModifyField::text_field(&label, &value));
+            }
+            fields
+        }
+    }
+}
+
+/// Rebuild a call of `original`'s variant from MODIFY form `values`
+/// (one per field, in [`form_fields_for_call`] order). Values are
+/// trimmed; a wrong count or any empty field is an error.
+fn tool_call_from_fields(original: &ToolCall, values: &[String]) -> Result<ToolCall, String> {
+    let trimmed: Vec<&str> = values.iter().map(|value| value.trim()).collect();
+    if trimmed.iter().any(|value| value.is_empty()) {
+        return Err("all fields are required".to_string());
+    }
+    match original {
+        ToolCall::AddDeck(_) => {
+            if trimmed.len() != 2 {
+                return Err("expected 2 fields".to_string());
+            }
+            Ok(ToolCall::AddDeck(AddDeckArgs {
+                name: trimmed[0].to_string(),
+                description: trimmed[1].to_string(),
+            }))
+        }
+        ToolCall::AddCard(_) => {
+            if trimmed.len() != 3 {
+                return Err("expected 3 fields".to_string());
+            }
+            Ok(ToolCall::AddCard(AddCardArgs {
+                deck_name: trimmed[0].to_string(),
+                front: trimmed[1].to_string(),
+                back: trimmed[2].to_string(),
+            }))
+        }
+    }
 }
 
 /// Build the UI card for a due row; `Card.id` carries the row UUID so the
@@ -380,7 +576,22 @@ impl App {
             agent_stream: None,
             pending_submits: VecDeque::new(),
             awaiting: None,
+            conversation: ConversationState::new(),
+            edit_fields: Vec::new(),
+            edit_focus: 0,
         };
+        app.refresh_decks();
+        // Session context snapshot, queued once before any turn (it
+        // stays pending until the first request sends it): all known
+        // decks plus the active deck's cards.
+        if let Some(active) = app.active_deck.clone() {
+            let cards = app
+                .handle
+                .block_on(app.db.list_cards_in_deck(active.id))
+                .unwrap_or_default();
+            let context = build_session_context(&app.decks, &active, &cards);
+            app.conversation.queue_system_context(&context);
+        }
         app.push_next_card();
         app
     }
@@ -573,6 +784,8 @@ impl App {
         if !self.history.grade_current_card(rating, plan.interval_after) {
             return;
         }
+        self.conversation
+            .queue_studied_card(&card.front, &card.back, rating.label());
         self.mode = Mode::Waiting;
         self.refresh_status();
     }
@@ -626,9 +839,55 @@ impl App {
         };
         self.deck_id = deck.id;
         self.active_deck = Some(deck.clone());
+        // Queue the switched deck's context (name, description, cards)
+        // for the next request, so the model always knows the active
+        // deck's contents without ids or timestamps.
+        let note = match self.handle.block_on(self.db.list_cards_in_deck(deck.id)) {
+            Ok(cards) => format!(
+                "Active deck changed to {} ({}). Cards in this deck:\n{}",
+                deck.name,
+                deck.description,
+                cards_section(&cards)
+            ),
+            Err(_) => format!(
+                "Active deck changed to {} ({}).",
+                deck.name, deck.description
+            ),
+        };
+        self.conversation.queue_system_context(&note);
         if !self.push_next_card() {
             self.mode = Mode::Waiting;
         }
+    }
+
+    /// Refresh the cached deck list from the database (picker + system
+    /// prompt source). Keeps the cached list on any failure; a dropped
+    /// connection latches through the usual retry path.
+    fn refresh_decks(&mut self) {
+        if self.db_down {
+            return;
+        }
+        match self.db_with_retry(|db| Box::pin(async move { db.list_decks().await })) {
+            DbOutcome::Success(decks) => self.decks = decks,
+            DbOutcome::Down | DbOutcome::Failed(_) => {}
+        }
+    }
+
+    /// Build the full provider request for one turn: fresh deck list,
+    /// rebuilt system prompt (active deck + deck list + optional card
+    /// context), then the entire conversation history.
+    fn turn_messages(
+        &mut self,
+        card_context: Option<&(String, String)>,
+        recommend_next: bool,
+    ) -> Vec<ChatCompletionRequestMessage> {
+        let card = card_context.map(|(front, back)| Card {
+            id: String::new(),
+            front: Text::from(front.clone()),
+            back: Text::from(back.clone()),
+        });
+        let system = build_system_prompt(self.active_deck.as_ref(), card.as_ref(), recommend_next);
+        self.conversation.messages_for_turn(system)
     }
 
     fn submit_input(&mut self) {
@@ -641,30 +900,31 @@ impl App {
         if question.trim().is_empty() {
             return;
         }
-        let system = if self.mode == Mode::CardHelp {
-            let card = self.current.as_ref().map(card_from_due);
-            build_system_prompt(self.active_deck.as_ref(), card.as_ref())
+        let card_context = if self.mode == Mode::CardHelp {
+            self.current
+                .as_ref()
+                .map(|card| (card.front.clone(), card.back.clone()))
         } else {
-            build_system_prompt(self.active_deck.as_ref(), None)
-        };
-        let ctx = AgentCtx {
-            system,
-            user: question.clone(),
-            assistant_text: String::new(),
+            None
         };
         // While a turn streams or a proposal awaits, the input stays
         // visible but submits queue: the input clears now, the user bubble
         // pushes only when the queued turn actually starts.
         if self.agent_busy() {
-            self.pending_submits.push_back(ctx);
+            self.pending_submits.push_back(PendingSubmit {
+                user_text: question,
+                card_context,
+            });
             return;
         }
+        self.conversation.queue_user(&question);
         if self.mode == Mode::CardHelp {
             self.ask_question_about_current_card(Text::from(question));
         } else {
             self.history.submit_user_message(lines);
         }
-        if !self.begin_agent_turn(ctx.system, ctx.user) {
+        let messages = self.turn_messages(card_context.as_ref(), false);
+        if !self.begin_agent_turn(messages, card_context) {
             self.start_next_pending();
         }
     }
@@ -687,10 +947,15 @@ impl App {
         self.agent_stream.is_some() || self.awaiting.is_some()
     }
 
-    /// Start one agent turn for `(system, user)`: pushes the streaming
-    /// bubble and spawns the producer thread. When the provider is not
-    /// configured, posts an info bubble instead and returns false.
-    fn begin_agent_turn(&mut self, system: String, user: String) -> bool {
+    /// Start one agent turn over a fully-built `messages` snapshot:
+    /// pushes the streaming bubble and spawns the producer thread. When
+    /// the provider is not configured, posts an info bubble instead and
+    /// returns false (the conversation stays pending for resend).
+    fn begin_agent_turn(
+        &mut self,
+        messages: Vec<ChatCompletionRequestMessage>,
+        card_context: Option<(String, String)>,
+    ) -> bool {
         let config = match ProviderConfig::from_env() {
             Ok(config) => config,
             Err(message) => {
@@ -698,26 +963,15 @@ impl App {
                 return false;
             }
         };
-        let ctx = AgentCtx {
-            system,
-            user,
-            assistant_text: String::new(),
-        };
-        self.start_agent_stream(config, ctx, None)
+        self.start_agent_stream(config, messages, card_context)
     }
 
-    /// Start the follow-up turn answering a resolved proposal with its
-    /// tool `result` (same context the original turn ran with). The input
-    /// is visible again (`Ask`) while it streams; submits queue.
-    fn begin_followup_turn(
-        &mut self,
-        system: String,
-        user: String,
-        assistant_text: String,
-        tool_call_id: String,
-        call: ToolCall,
-        result: String,
-    ) {
+    /// Start the Suggest follow-up turn: the tool exchange was already
+    /// recorded in the conversation at approval time, so this only
+    /// rebuilds the request (fresh deck list, preserved card context)
+    /// and sends the full history. The input is visible again (`Ask`)
+    /// while it streams; submits queue.
+    fn begin_followup_turn(&mut self, card_context: Option<(String, String)>) {
         self.mode = Mode::Ask;
         let config = match ProviderConfig::from_env() {
             Ok(config) => config,
@@ -727,27 +981,26 @@ impl App {
                 return;
             }
         };
-        let ctx = AgentCtx {
-            system,
-            user,
-            assistant_text,
-        };
-        self.start_agent_stream(config, ctx, Some((tool_call_id, call, result)));
+        let messages = self.turn_messages(card_context.as_ref(), true);
+        self.start_agent_stream(config, messages, card_context);
     }
 
-    /// Push the streaming bubble and spawn the producer thread running one
-    /// turn (a plain turn, or `followup` = tool id/call/result answering an
-    /// earlier call) into it.
+    /// Push the streaming bubble and spawn the producer thread running
+    /// the turn over `messages` into it.
     fn start_agent_stream(
         &mut self,
         config: ProviderConfig,
-        ctx: AgentCtx,
-        followup: Option<(String, ToolCall, String)>,
+        messages: Vec<ChatCompletionRequestMessage>,
+        card_context: Option<(String, String)>,
     ) -> bool {
         let (tx, rx) = mpsc::channel();
-        spawn_agent_turn(config, ctx.clone(), followup, tx);
+        spawn_agent_turn(config, messages, tx);
         let id = self.history.push_streaming_message();
-        self.agent_stream = Some(AgentStream { id, rx, ctx });
+        self.agent_stream = Some(AgentStream {
+            id,
+            rx,
+            card_context,
+        });
         true
     }
 
@@ -760,7 +1013,11 @@ impl App {
         let Some(stream) = self.agent_stream.take() else {
             return;
         };
-        let AgentStream { id, rx, ctx } = stream;
+        let AgentStream {
+            id,
+            rx,
+            card_context,
+        } = stream;
         let mut outcome: Option<TurnOutcome> = None;
         let mut failure: Option<String> = None;
         let mut disconnected = false;
@@ -797,35 +1054,42 @@ impl App {
                 self.mode = Mode::Ask;
                 self.start_next_pending();
             } else {
-                self.agent_stream = Some(AgentStream { id, rx, ctx });
+                self.agent_stream = Some(AgentStream {
+                    id,
+                    rx,
+                    card_context,
+                });
             }
             return;
         };
         self.history.finish_streaming(id);
         let TurnOutcome {
             text: assistant_text,
-            tool_call,
-            tool_call_id,
+            tool_calls,
         } = outcome;
-        match tool_call {
-            Some(call) => {
-                let proposal_id = self.history.push_tool_proposal(call.clone());
-                self.awaiting = Some(AwaitingProposal {
-                    proposal_id,
-                    tool_call_id: tool_call_id.unwrap_or_default(),
-                    call,
-                    system: ctx.system,
-                    user: ctx.user,
-                    tool_result: String::new(),
-                    assistant_text,
-                });
-                self.mode = Mode::Approving;
-            }
-            None => {
-                self.mode = Mode::Ask;
-                self.start_next_pending();
-            }
+        if tool_calls.is_empty() {
+            self.conversation.record_assistant_text(&assistant_text);
+            self.conversation.mark_sent();
+            self.mode = Mode::Ask;
+            self.start_next_pending();
+            return;
         }
+        // Propose the calls one at a time from the queue. Nothing is
+        // recorded or marked sent yet: the whole multi-call exchange is
+        // recorded when the queue drains at resolution time.
+        let mut calls = tool_calls.into_iter();
+        let current = calls.next().expect("non-empty tool calls");
+        let proposal_id = self.history.push_tool_proposal(current.call.clone());
+        self.awaiting = Some(AwaitingProposal {
+            proposal_id,
+            current,
+            queue: calls.collect(),
+            results: Vec::new(),
+            approved: None,
+            assistant_text,
+            card_context,
+        });
+        self.mode = Mode::Approving;
     }
 
     /// Start the oldest queued submit when the agent is idle: its user
@@ -839,10 +1103,12 @@ impl App {
         if self.agent_busy() {
             return;
         }
-        while let Some(ctx) = self.pending_submits.pop_front() {
+        while let Some(submit) = self.pending_submits.pop_front() {
             self.history
-                .submit_user_message(vec![Line::from(ctx.user.clone())]);
-            if self.begin_agent_turn(ctx.system, ctx.user) {
+                .submit_user_message(vec![Line::from(submit.user_text.clone())]);
+            self.conversation.queue_user(&submit.user_text);
+            let messages = self.turn_messages(submit.card_context.as_ref(), false);
+            if self.begin_agent_turn(messages, submit.card_context) {
                 return;
             }
         }
@@ -860,15 +1126,18 @@ impl App {
     /// awaiting context (with the tool result) for a possible Suggest
     /// follow-up. A failure returns silently to Ask and drains the
     /// submit queue.
-    fn run_approved_call(&mut self, awaiting: AwaitingProposal, call: ToolCall, modified: bool) {
-        let AwaitingProposal {
-            proposal_id,
-            tool_call_id,
-            system,
-            user,
-            assistant_text,
-            ..
-        } = awaiting;
+    fn run_approved_call(
+        &mut self,
+        mut awaiting: AwaitingProposal,
+        call: ToolCall,
+        modified: bool,
+    ) {
+        // The executed call (possibly the modified edit) is what gets
+        // recorded in the exchange.
+        awaiting.current = PendingToolCall {
+            id: awaiting.current.id.clone(),
+            call: call.clone(),
+        };
         match self.execute_proposal(&call) {
             Ok(summary) => {
                 let outcome = if modified {
@@ -880,28 +1149,69 @@ impl App {
                         summary: summary.clone(),
                     }
                 };
-                self.history.resolve_tool_proposal(proposal_id, outcome);
+                self.resolve_current_proposal(
+                    awaiting,
+                    outcome,
+                    summary.clone(),
+                    Some((summary, call)),
+                );
+            }
+            Err(err) => {
+                let summary = truncate_error(&err);
+                let result = format!("Tool execution failed: {summary}");
+                self.resolve_current_proposal(
+                    awaiting,
+                    ProposalOutcome::Failed { summary },
+                    result,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Common tail for every resolution of the proposal currently on
+    /// screen (approved/modified/failed/rejected): resolves its bubble
+    /// with `outcome`, records `(call, result)` in the awaiting results,
+    /// then either proposes the next queued call immediately (no DONE
+    /// prompt, no follow-up yet) or, with the queue drained, records the
+    /// whole multi-call exchange in the conversation and settles: DONE
+    /// post-action prompt when anything was approved, otherwise back to
+    /// Ask silently with the submit queue drained.
+    fn resolve_current_proposal(
+        &mut self,
+        mut awaiting: AwaitingProposal,
+        outcome: ProposalOutcome,
+        result: String,
+        approved_summary: Option<(String, ToolCall)>,
+    ) {
+        self.history
+            .resolve_tool_proposal(awaiting.proposal_id, outcome);
+        if let Some(approved) = approved_summary {
+            awaiting.approved = Some(approved);
+        }
+        awaiting.results.push((awaiting.current.clone(), result));
+        if let Some(next) = awaiting.queue.pop_front() {
+            let proposal_id = self.history.push_tool_proposal(next.call.clone());
+            awaiting.proposal_id = proposal_id;
+            awaiting.current = next;
+            self.awaiting = Some(awaiting);
+            self.mode = Mode::Approving;
+            return;
+        }
+        self.conversation
+            .record_tool_exchange(&awaiting.assistant_text, &awaiting.results);
+        match awaiting.approved.clone() {
+            Some((summary, call)) => {
                 let suggest_label = match &call {
                     ToolCall::AddCard(_) => "SUGGEST ANOTHER CARD",
                     ToolCall::AddDeck(_) => "SUGGEST ANOTHER ACTION",
                 };
-                self.history
-                    .push_continue_prompt(summary.clone(), suggest_label);
-                self.awaiting = Some(AwaitingProposal {
-                    proposal_id,
-                    tool_call_id,
-                    call,
-                    system,
-                    user,
-                    tool_result: summary,
-                    assistant_text,
-                });
+                self.history.push_continue_prompt(summary, suggest_label);
+                self.awaiting = Some(awaiting);
                 self.mode = Mode::PostApproval;
             }
-            Err(err) => {
-                let summary = truncate_error(&err);
-                self.history
-                    .resolve_tool_proposal(proposal_id, ProposalOutcome::Failed { summary });
+            None => {
+                self.awaiting = None;
                 self.mode = Mode::Ask;
                 self.start_next_pending();
             }
@@ -918,91 +1228,72 @@ impl App {
                 let Some(awaiting) = self.awaiting.as_ref() else {
                     return;
                 };
-                let (proposal_id, prefill) = (
-                    awaiting.proposal_id,
-                    match &awaiting.call {
-                        ToolCall::AddDeck(args) => {
-                            format!("{} | {}", args.name, args.description)
-                        }
-                        ToolCall::AddCard(args) => {
-                            format!("{} | {} | {}", args.deck_name, args.front, args.back)
-                        }
-                    },
-                );
+                let proposal_id = awaiting.proposal_id;
+                let deck_names: Vec<String> =
+                    self.decks.iter().map(|deck| deck.name.clone()).collect();
+                self.edit_fields = modify_fields_for_call(&awaiting.current.call, &deck_names);
+                self.edit_focus = 0;
                 self.history
                     .set_proposal_selection(proposal_id, ProposalChoice::Modify);
-                self.input.set_text(&prefill);
                 self.mode = Mode::EditingProposal;
             }
             ProposalChoice::Yes => {
                 let Some(awaiting) = self.awaiting.take() else {
                     return;
                 };
-                let call = awaiting.call.clone();
+                let call = awaiting.current.call.clone();
                 self.run_approved_call(awaiting, call, false);
             }
             ProposalChoice::No => {
                 let Some(awaiting) = self.awaiting.take() else {
                     return;
                 };
-                self.history
-                    .resolve_tool_proposal(awaiting.proposal_id, ProposalOutcome::Rejected);
-                self.mode = Mode::Ask;
-                self.start_next_pending();
+                self.resolve_current_proposal(
+                    awaiting,
+                    ProposalOutcome::Rejected,
+                    "The user rejected this action. Do not retry it; respond briefly.".to_string(),
+                    None,
+                );
             }
         }
     }
 
-    /// Submit the edited proposal arguments: parse the `|`-separated input
-    /// back into a call of the proposed kind and run it as an approval. An
-    /// unparseable edit posts an info bubble, restores the typed text, and
-    /// stays in `EditingProposal`.
-    fn submit_modified_proposal(&mut self) {
-        let lines = self.input.take();
-        let text = lines
-            .iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (parsed, expected) = match self.awaiting.as_ref() {
-            Some(awaiting) => {
-                let parts: Vec<&str> = text.split('|').map(|part| part.trim()).collect();
-                let all_filled = parts.iter().all(|part| !part.is_empty());
-                match &awaiting.call {
-                    ToolCall::AddDeck(_) => (
-                        (parts.len() == 2 && all_filled).then(|| {
-                            ToolCall::AddDeck(AddDeckArgs {
-                                name: parts[0].to_string(),
-                                description: parts[1].to_string(),
-                            })
-                        }),
-                        "`name | description`",
-                    ),
-                    ToolCall::AddCard(_) => (
-                        (parts.len() == 3 && all_filled).then(|| {
-                            ToolCall::AddCard(AddCardArgs {
-                                deck_name: parts[0].to_string(),
-                                front: parts[1].to_string(),
-                                back: parts[2].to_string(),
-                            })
-                        }),
-                        "`deck_name | front | back`",
-                    ),
-                }
+    /// Submit the MODIFY form: rebuild the call from the field values
+    /// and run it as an approval. An invalid form (any empty field)
+    /// posts an info bubble, focuses the first empty field, and stays
+    /// in `EditingProposal` (values are read non-destructively, so the
+    /// form is untouched on error).
+    fn submit_edit_form(&mut self) {
+        if self.edit_fields.is_empty() {
+            return;
+        }
+        let values = field_values(&self.edit_fields);
+        let Some(original) = self
+            .awaiting
+            .as_ref()
+            .map(|awaiting| awaiting.current.call.clone())
+        else {
+            return;
+        };
+        match tool_call_from_fields(&original, &values) {
+            Ok(call) => {
+                let Some(awaiting) = self.awaiting.take() else {
+                    return;
+                };
+                self.edit_fields.clear();
+                self.edit_focus = 0;
+                self.run_approved_call(awaiting, call, true);
             }
-            None => return,
-        };
-        let Some(call) = parsed else {
-            self.history.push_info_message(format!(
-                "Could not parse modified action: expected {expected}"
-            ));
-            self.input.set_text(&text);
-            return;
-        };
-        let Some(awaiting) = self.awaiting.take() else {
-            return;
-        };
-        self.run_approved_call(awaiting, call, true);
+            Err(_) => {
+                self.edit_focus = values
+                    .iter()
+                    .position(|value| value.trim().is_empty())
+                    .unwrap_or(0);
+                self.history.push_info_message(
+                    "All fields are required to modify this action.".to_string(),
+                );
+            }
+        }
     }
 
     /// Handle a key event. Returns true when the app should quit.
@@ -1171,14 +1462,7 @@ impl App {
                 }
             }
             PostActionChoice::SuggestAnother => match self.awaiting.take() {
-                Some(awaiting) => self.begin_followup_turn(
-                    awaiting.system,
-                    awaiting.user,
-                    awaiting.assistant_text,
-                    awaiting.tool_call_id,
-                    awaiting.call,
-                    awaiting.tool_result,
-                ),
+                Some(awaiting) => self.begin_followup_turn(awaiting.card_context),
                 None => {
                     self.mode = Mode::Ask;
                     self.start_next_pending();
@@ -1188,18 +1472,60 @@ impl App {
     }
 
     /// Editing a proposal's arguments: Esc returns to the dialogue (the
-    /// selection stays `Modify`), Enter parses and runs the edit, and
-    /// everything else edits the input text.
+    /// selection stays `Modify`), Enter parses and runs the edit.
+    /// Tab/Shift-Tab (and Up/Down on a text field) move field focus;
+    /// arrow keys cycle a focused select field; everything else edits
+    /// the focused text field.
     fn handle_editing_key(&mut self, key: event::KeyEvent) {
         if self.handle_scroll_key(key) {
             return;
         }
+        let field_count = self.edit_fields.len();
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Approving;
             }
-            KeyCode::Enter => self.submit_modified_proposal(),
-            _ => self.input.handle_key(key),
+            KeyCode::Enter => self.submit_edit_form(),
+            KeyCode::Tab if field_count > 0 => {
+                self.edit_focus = (self.edit_focus + 1) % field_count;
+            }
+            KeyCode::BackTab if field_count > 0 => {
+                self.edit_focus = (self.edit_focus + field_count - 1) % field_count;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
+                let is_select = matches!(
+                    self.edit_fields
+                        .get(self.edit_focus)
+                        .map(|field| &field.kind),
+                    Some(ModifyFieldKind::Select { .. })
+                );
+                if is_select {
+                    if let Some(field) = self.edit_fields.get_mut(self.edit_focus) {
+                        if let ModifyFieldKind::Select { options, index } = &mut field.kind {
+                            let delta = match key.code {
+                                KeyCode::Up | KeyCode::Right => 1,
+                                _ => -1,
+                            };
+                            *index = cycle_deck_index(*index, delta, options.len());
+                        }
+                    }
+                } else if field_count > 0 && key.code == KeyCode::Down {
+                    self.edit_focus = (self.edit_focus + 1) % field_count;
+                } else if field_count > 0 && key.code == KeyCode::Up {
+                    self.edit_focus = (self.edit_focus + field_count - 1) % field_count;
+                } else if let Some(field) = self.edit_fields.get_mut(self.edit_focus) {
+                    if let ModifyFieldKind::Text(input) = &mut field.kind {
+                        input.handle_key(key);
+                    }
+                }
+            }
+            _ => {
+                if let Some(field) = self.edit_fields.get_mut(self.edit_focus) {
+                    if let ModifyFieldKind::Text(input) = &mut field.kind {
+                        input.handle_key(key);
+                    }
+                }
+            }
         }
     }
 
@@ -1236,12 +1562,52 @@ impl App {
                 self.render_guide_bar(frame, bottom_area);
             }
             Mode::EditingProposal => {
-                let [history_area, bottom_area] =
-                    Layout::vertical([Constraint::Min(0), Constraint::Length(3)])
-                        .areas(frame.area());
+                let field_count = self.edit_fields.len().max(1) as u16;
+                let [history_area, form_area, guide_area] = Layout::vertical([
+                    Constraint::Min(0),
+                    Constraint::Length(3 * field_count),
+                    Constraint::Length(3),
+                ])
+                .areas(frame.area());
                 self.history.render(frame, history_area);
-                self.input
-                    .render_titled(frame, bottom_area, "Modify action");
+                for (index, field) in self.edit_fields.iter().enumerate() {
+                    let slot = Rect::new(
+                        form_area.x,
+                        form_area.y + 3 * index as u16,
+                        form_area.width,
+                        3,
+                    );
+                    let focused = index == self.edit_focus;
+                    let title = if focused {
+                        format!("▸ {}", field.label)
+                    } else {
+                        field.label.clone()
+                    };
+                    match &field.kind {
+                        ModifyFieldKind::Text(input) => {
+                            input.render_titled_focused(frame, slot, &title, focused);
+                        }
+                        ModifyFieldKind::Select { .. } => {
+                            let style = if focused {
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::Gray)
+                            };
+                            let block = Block::bordered()
+                                .title(title)
+                                .border_style(style)
+                                .title_style(style);
+                            let value = deck_field_value(field);
+                            frame.render_widget(
+                                Paragraph::new(format!("{value} ▾")).block(block),
+                                slot,
+                            );
+                        }
+                    }
+                }
+                self.render_guide_bar(frame, guide_area);
             }
         }
         if self.dialog_open {
@@ -1269,6 +1635,7 @@ impl App {
             Mode::Waiting => (GUIDE_WAITING, "Review (graded)"),
             Mode::Approving => (GUIDE_APPROVING, "Tool approval"),
             Mode::PostApproval => (GUIDE_POST_APPROVAL, "Next step"),
+            Mode::EditingProposal => (GUIDE_EDITING, "Modify action"),
             _ => (GUIDE_REVIEW, "Review"),
         };
         let bar = Paragraph::new(text)
@@ -1308,14 +1675,13 @@ impl App {
     }
 }
 
-/// Spawn the producer thread for one agent turn: it builds a current-thread
-/// tokio runtime, runs the turn (a plain [`srs_tui::agent::run_turn`], or
-/// `run_turn_with_tool_result` answering `followup`), streams content
-/// deltas as [`AgentEvent::Text`], and ends with `Done`/`Error`.
+/// Spawn the producer thread for one agent turn over a fully-built
+/// `messages` snapshot: it builds a current-thread tokio runtime, runs
+/// the turn, streams content deltas as [`AgentEvent::Text`], and ends
+/// with `Done`/`Error`.
 fn spawn_agent_turn(
     config: ProviderConfig,
-    ctx: AgentCtx,
-    followup: Option<(String, ToolCall, String)>,
+    messages: Vec<ChatCompletionRequestMessage>,
     tx: Sender<AgentEvent>,
 ) {
     std::thread::spawn(move || {
@@ -1330,32 +1696,8 @@ fn spawn_agent_turn(
                     let mut sink = |chunk: &str| {
                         let _ = sink_tx.send(AgentEvent::Text(chunk.to_string()));
                     };
-                    match &followup {
-                        Some((tool_call_id, call, result)) => {
-                            srs_tui::agent::run_turn_with_tool_result(
-                                &client,
-                                &config.model,
-                                &ctx.system,
-                                &ctx.user,
-                                &ctx.assistant_text,
-                                tool_call_id,
-                                call,
-                                result,
-                                &mut sink,
-                            )
-                            .await
-                        }
-                        None => {
-                            srs_tui::agent::run_turn(
-                                &client,
-                                &config.model,
-                                &ctx.system,
-                                &ctx.user,
-                                &mut sink,
-                            )
-                            .await
-                        }
-                    }
+                    srs_tui::agent::run_turn_messages(&client, &config.model, messages, &mut sink)
+                        .await
                 })
             }
             Err(err) => Err(anyhow::Error::new(err)),
@@ -1605,6 +1947,10 @@ fn run_ui(
 
 fn main() -> Result<()> {
     srs_tui::agent::load_keys_env();
+    eprintln!(
+        "agent trace log: {}",
+        srs_tui::agent::trace_log_path().display()
+    );
     let admin_url = derive_admin_url(
         non_empty_env("AATHIFY_ADMIN_DATABASE_URL"),
         non_empty_env("DATABASE_URL"),
@@ -1718,13 +2064,23 @@ mod tests {
         let deck = Deck {
             id: Uuid::nil(),
             name: "tamil-vocab".to_string(),
-            description: "Tamil words".to_string(),
+            description: DECK_DESCRIPTION.to_string(),
         };
-        let with_deck = build_system_prompt(Some(&deck), None);
+        let with_deck = build_system_prompt(Some(&deck), None, false);
         assert!(with_deck.contains("tamil-vocab"));
-        assert!(with_deck.contains("Tamil words"));
+        assert!(with_deck.contains("Madurai"), "{with_deck}");
+        assert!(with_deck.contains("kotuntamil"), "{with_deck}");
         assert!(with_deck.contains("add_card"));
         assert!(with_deck.contains("deck_name=\"tamil-vocab\""));
+        assert!(
+            with_deck.contains("spoken forms over literary"),
+            "{with_deck}"
+        );
+        assert!(with_deck.contains("Do not flatter"), "{with_deck}");
+        // The deck list lives in the queued session context, not here.
+        assert!(!with_deck.contains("Known decks:"), "{with_deck}");
+        assert!(!with_deck.contains("recommend another card"));
+        assert!(!with_deck.contains(&deck.id.to_string()), "{with_deck}");
         assert!(!with_deck.contains("current card"));
         assert!(with_deck.contains("Latin characters only"), "{with_deck}");
 
@@ -1733,15 +2089,207 @@ mod tests {
             front: Text::from("father"),
             back: Text::from("tandai"),
         };
-        let with_card = build_system_prompt(Some(&deck), Some(&card));
+        let with_card = build_system_prompt(Some(&deck), Some(&card), false);
         assert!(with_card.contains("front \"father\""), "{with_card}");
         assert!(with_card.contains("back \"tandai\""), "{with_card}");
 
-        let bare = build_system_prompt(None, None);
+        let bare = build_system_prompt(None, None, false);
         assert!(bare.contains("Latin characters only"), "{bare}");
         assert!(!bare.contains("currently studying"));
         assert!(!bare.contains("active deck"));
         assert!(!bare.contains("current card"));
+
+        // Suggest follow-ups get the strong directive: prefer one card,
+        // occasionally a small batch of 2-3, as tool calls.
+        let recommend = build_system_prompt(Some(&deck), None, true);
+        assert!(recommend.contains("recommend another card"), "{recommend}");
+        assert!(
+            recommend.contains("Prefer a single add_card proposal"),
+            "{recommend}"
+        );
+        assert!(
+            recommend.contains("occasionally propose 2-3"),
+            "{recommend}"
+        );
+        assert!(!recommend.contains("exactly one"), "{recommend}");
+        assert!(recommend.contains("sequential approval"), "{recommend}");
+        assert!(recommend.contains("Do not flatter"), "{recommend}");
+    }
+
+    #[test]
+    fn session_context_lists_decks_and_active_cards_without_ids() {
+        let card_id = Uuid::new_v4();
+        let decks = vec![
+            Deck {
+                id: Uuid::nil(),
+                name: "tamil-vocab".to_string(),
+                description: DECK_DESCRIPTION.to_string(),
+            },
+            Deck {
+                id: Uuid::nil(),
+                name: "spanish-basics".to_string(),
+                description: "Spanish words".to_string(),
+            },
+        ];
+        let cards = vec![
+            DeckCard {
+                id: card_id,
+                front: "father".to_string(),
+                back: "appa".to_string(),
+            },
+            DeckCard {
+                id: Uuid::nil(),
+                front: "hello".to_string(),
+                back: "vannakkam".to_string(),
+            },
+        ];
+        let context = build_session_context(&decks, &decks[0], &cards);
+        assert!(context.contains("Session context:"), "{context}");
+        assert!(context.contains("- tamil-vocab: "), "{context}");
+        assert!(context.contains("Madurai"), "{context}");
+        assert!(context.contains("kotuntamil"), "{context}");
+        assert!(
+            context.contains("- spanish-basics: Spanish words"),
+            "{context}"
+        );
+        assert!(context.contains("Active deck: tamil-vocab"), "{context}");
+        assert!(
+            context.contains("- front \"father\" / back \"appa\""),
+            "{context}"
+        );
+        assert!(
+            context.contains("- front \"hello\" / back \"vannakkam\""),
+            "{context}"
+        );
+        assert!(!context.contains(&card_id.to_string()), "{context}");
+
+        let empty = build_session_context(&decks, &decks[0], &[]);
+        assert!(empty.contains("- (no cards yet)"), "{empty}");
+    }
+
+    #[test]
+    fn modify_form_fields_roundtrip_and_reject_empty() {
+        let deck_call = ToolCall::AddDeck(AddDeckArgs {
+            name: "Fruits".to_string(),
+            description: "Fruit vocabulary".to_string(),
+        });
+        let fields = form_fields_for_call(&deck_call);
+        assert_eq!(
+            fields,
+            vec![
+                ("Name".to_string(), "Fruits".to_string()),
+                ("Description".to_string(), "Fruit vocabulary".to_string()),
+            ]
+        );
+        let values: Vec<String> = fields.into_iter().map(|(_, value)| value).collect();
+        assert_eq!(
+            tool_call_from_fields(&deck_call, &values),
+            Ok(deck_call.clone())
+        );
+
+        let card_call = ToolCall::AddCard(AddCardArgs {
+            deck_name: "tamil-vocab".to_string(),
+            front: "father".to_string(),
+            back: "appa".to_string(),
+        });
+        let fields = form_fields_for_call(&card_call);
+        assert_eq!(fields[0].0, "Deck");
+        assert_eq!(fields[1].0, "Front");
+        assert_eq!(fields[2].0, "Back");
+        let values: Vec<String> = fields.into_iter().map(|(_, value)| value).collect();
+        assert_eq!(
+            tool_call_from_fields(&card_call, &values),
+            Ok(card_call.clone())
+        );
+
+        assert!(tool_call_from_fields(
+            &card_call,
+            &["tamil-vocab".into(), "  ".into(), "appa".into()]
+        )
+        .is_err());
+        assert!(tool_call_from_fields(&deck_call, &["Fruits".into()]).is_err());
+    }
+
+    #[test]
+    fn cycle_deck_index_wraps_both_directions() {
+        assert_eq!(cycle_deck_index(0, -1, 3), 2);
+        assert_eq!(cycle_deck_index(2, 1, 3), 0);
+        assert_eq!(cycle_deck_index(1, 1, 3), 2);
+        assert_eq!(cycle_deck_index(1, -1, 3), 0);
+        assert_eq!(cycle_deck_index(0, 1, 1), 0);
+        assert_eq!(cycle_deck_index(0, -1, 1), 0);
+        assert_eq!(cycle_deck_index(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn modify_fields_deck_is_select_over_existing_decks() {
+        let card_call = ToolCall::AddCard(AddCardArgs {
+            deck_name: "b-deck".to_string(),
+            front: "father".to_string(),
+            back: "appa".to_string(),
+        });
+        let decks = vec!["a-deck".to_string(), "b-deck".to_string()];
+        let fields = modify_fields_for_call(&card_call, &decks);
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].label, "Deck");
+        assert_eq!(deck_field_value(&fields[0]), "b-deck");
+        match &fields[0].kind {
+            ModifyFieldKind::Select { options, index } => {
+                assert_eq!(options, &decks);
+                assert_eq!(*index, 1);
+            }
+            ModifyFieldKind::Text(_) => panic!("deck field must be a select"),
+        }
+        // Values feed the unchanged values-based rebuild.
+        assert_eq!(
+            tool_call_from_fields(&card_call, &field_values(&fields)),
+            Ok(card_call.clone())
+        );
+
+        // A proposed deck missing from the list is prepended and
+        // preselected, preserving its value.
+        let ghost = ToolCall::AddCard(AddCardArgs {
+            deck_name: "ghost".to_string(),
+            ..AddCardArgs {
+                deck_name: "b-deck".to_string(),
+                front: "father".to_string(),
+                back: "appa".to_string(),
+            }
+        });
+        let fields = modify_fields_for_call(&ghost, &decks);
+        assert_eq!(deck_field_value(&fields[0]), "ghost");
+        match &fields[0].kind {
+            ModifyFieldKind::Select { options, index } => {
+                assert_eq!(
+                    options,
+                    &vec![
+                        "ghost".to_string(),
+                        "a-deck".to_string(),
+                        "b-deck".to_string()
+                    ]
+                );
+                assert_eq!(*index, 0);
+            }
+            ModifyFieldKind::Text(_) => panic!("deck field must be a select"),
+        }
+        assert_eq!(
+            tool_call_from_fields(&ghost, &field_values(&fields)),
+            Ok(ghost.clone())
+        );
+
+        // AddDeck stays all-text.
+        let deck_call = ToolCall::AddDeck(AddDeckArgs {
+            name: "Fruits".to_string(),
+            description: "Fruit vocabulary".to_string(),
+        });
+        let fields = modify_fields_for_call(&deck_call, &decks);
+        assert!(fields
+            .iter()
+            .all(|field| matches!(field.kind, ModifyFieldKind::Text(_))));
+        assert_eq!(
+            tool_call_from_fields(&deck_call, &field_values(&fields)),
+            Ok(deck_call.clone())
+        );
     }
 
     /// The status line shows one chip per bucket on that bucket's color —
@@ -1843,7 +2391,7 @@ mod tests {
             line.spans[3].content.to_string(),
             "  Next card due in 30m  "
         );
-        assert_eq!(line.spans[3].style.bg, Some(Color::LightRed));
+        assert_eq!(line.spans[3].style.bg, Some(Color::Gray));
 
         // Cards due now: the fourth chip stays hidden even with a
         // scheduled next card.

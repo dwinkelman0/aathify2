@@ -130,6 +130,19 @@ RETURNS TABLE (
    ORDER BY d.name;
 $$ LANGUAGE SQL;
 
+-- All cards in one deck ordered by front (session-context snapshot).
+CREATE OR REPLACE FUNCTION list_cards_in_deck(p_deck_id UUID)
+RETURNS TABLE (
+  id    UUID,
+  front TEXT,
+  back  TEXT
+) AS $$
+  SELECT c.id, c.front, c.back
+    FROM cards c
+   WHERE c.deck_id = p_deck_id
+   ORDER BY c.front;
+$$ LANGUAGE SQL;
+
 -- Due/total card counts plus the next future due time for one deck.
 -- Aggregates without GROUP BY always return exactly one row, even for an
 -- empty deck (0, 0, NULL), matching query_one semantics.

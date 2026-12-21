@@ -1,6 +1,7 @@
-//! Standalone tool-call check: prove that one streaming turn intercepts a
-//! typed tool call, and that a plain question comes back as text with no
-//! tool call. No TUI, no database — the intercepted call is only printed.
+//! Standalone Rig tool-call check: prove that a Rig `AgentRun` stepped by
+//! [`RigDriver`] pauses at a typed tool call (answered here with a canned
+//! result), and that a plain question comes back as text with no tool call.
+//! No TUI, no database — the intercepted call is only printed.
 //!
 //! Usage: `cargo run -q -p srs-tui --example tool_check -- [add-deck|no-tool]`
 //! (without an argument, both cases run sequentially).
@@ -15,55 +16,27 @@
 //! `glm-5.3`, a Chat Completions model this key's subscription covers). The
 //! key is never printed.
 
-use std::{fmt::Display, path::PathBuf};
+use std::fmt::Display;
+use std::io::Write;
 
-use async_openai::{config::OpenAIConfig, Client};
-use srs_tui::agent::{run_turn, ToolCall};
+use srs_tui::agent::{
+    load_keys_env, DriverEvent, PendingToolCall, ProviderConfig, RigDriver, RigMessage, ToolCall,
+};
 
 /// Cap on provider error text printed to stderr, so a verbose failure cannot
 /// flood the terminal. Large enough to keep a provider's actionable message
 /// intact — e.g. a quota guidance note runs past 300 chars.
 const MAX_ERROR_CHARS: usize = 600;
 
-/// Header the Go inference base requires on every request; the balance-billed
-/// base ignores it.
-const SESSION_HEADER: &str = "x-opencode-session";
+/// Canned result fed back for the add-deck call in the prototype check:
+/// no database exists here, so the run is answered in words only.
+const CANNED_DECK_RESULT: &str = "Deck 'Fruits' created (prototype)";
 
 /// Which case(s) to run, from the single command-line argument.
 enum Case {
     AddDeck,
     NoTool,
     Both,
-}
-
-/// Provider settings for the check.
-struct ProviderConfig {
-    api_key: String,
-    base_url: String,
-    model: String,
-}
-
-impl ProviderConfig {
-    fn from_env() -> Result<ProviderConfig, String> {
-        let api_key = std::env::var("OPENCODE_API_KEY").unwrap_or_default();
-        if api_key.trim().is_empty() {
-            return Err(String::from(
-                "OPENCODE_API_KEY is not set (env or keys.env); tool check unavailable",
-            ));
-        }
-        let base_url = std::env::var("OPENCODE_BASE_URL").unwrap_or_else(|_| {
-            // Go-subscription base (this key's scope). Keys billed from a
-            // workspace balance use `https://opencode.ai/inference/openai/v1`
-            // instead; free-tier models are only served inside OpenCode.
-            String::from("https://opencode.ai/inference/go/openai/v1")
-        });
-        let model = std::env::var("OPENCODE_MODEL").unwrap_or_else(|_| String::from("glm-5.3"));
-        Ok(ProviderConfig {
-            api_key,
-            base_url,
-            model,
-        })
-    }
 }
 
 fn main() {
@@ -78,7 +51,7 @@ fn main() {
     let config = match ProviderConfig::from_env() {
         Ok(config) => config,
         Err(message) => {
-            eprintln!("{message}");
+            eprintln!("{message}; tool check unavailable");
             std::process::exit(2);
         }
     };
@@ -86,7 +59,7 @@ fn main() {
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
-    match runtime.block_on(run_cases(config, &case)) {
+    match runtime.block_on(run_cases(&config, &case)) {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(message) => {
@@ -111,61 +84,112 @@ fn collect_case_arg() -> Result<Case, String> {
 
 /// Run the selected case(s) against the provider. Returns whether every
 /// selected case passed; a provider failure is an `Err`.
-async fn run_cases(config: ProviderConfig, case: &Case) -> Result<bool, String> {
-    let openai_config = OpenAIConfig::new()
-        .with_api_key(config.api_key)
-        .with_api_base(config.base_url)
-        .with_header(SESSION_HEADER, build_session_id())
-        .map_err(format_provider_error)?;
-    let client = Client::with_config(openai_config);
-
+async fn run_cases(config: &ProviderConfig, case: &Case) -> Result<bool, String> {
     let mut passed = true;
     if matches!(case, Case::AddDeck | Case::Both) {
-        passed &= run_add_deck_case(&client, &config.model).await?;
+        passed &= run_add_deck_case(config).await?;
     }
     if matches!(case, Case::NoTool | Case::Both) {
-        passed &= run_no_tool_case(&client, &config.model).await?;
+        passed &= run_no_tool_case(config).await?;
     }
     Ok(passed)
 }
 
-/// Add-deck case: the model must answer with an intercepted
-/// `AddDeck{name: "Fruits", description: contains "Fruit"}` call.
-async fn run_add_deck_case(client: &Client<OpenAIConfig>, model: &str) -> Result<bool, String> {
-    let outcome = run_turn(
-        client,
-        model,
-        "You have access to deck tools. Call the add_deck tool to add the deck the user describes.",
-        "Add a new deck named 'Fruits' with the description 'Fruit vocabulary'. Use the add_deck tool.",
-        &mut |_| {},
-    )
-    .await
-    .map_err(format_provider_error_chain)?;
-    println!("add-deck outcome: {outcome:?}");
-    let passed = matches!(
-        &outcome.tool_call,
-        Some(ToolCall::AddDeck(args))
-            if args.name == "Fruits" && args.description.contains("Fruit")
-    );
-    println!("add-deck: {}", if passed { "PASS" } else { "FAIL" });
-    Ok(passed)
+/// Drive one Rig run to completion, printing streamed text as it arrives,
+/// auto-deciding every paused tool-call batch with `answer`, and returning
+/// the run's final text, the first batch seen, and the full history.
+async fn drive_run(
+    mut driver: RigDriver,
+    answer: impl Fn(&PendingToolCall) -> String,
+) -> Result<(String, Option<Vec<PendingToolCall>>, Vec<RigMessage>), String> {
+    let mut first_batch: Option<Vec<PendingToolCall>> = None;
+    loop {
+        match driver.next_event().await.map_err(format_provider_error)? {
+            DriverEvent::Text(text) => {
+                print!("{text}");
+                std::io::stdout().flush().ok();
+            }
+            DriverEvent::ToolCalls(calls) => {
+                println!("\npaused at tool calls: {calls:?}");
+                if first_batch.is_none() {
+                    first_batch = Some(calls.clone());
+                }
+                let results = calls
+                    .iter()
+                    .map(|call| (call.id.clone(), answer(call)))
+                    .collect();
+                driver
+                    .provide_tool_results(results)
+                    .map_err(format_provider_error)?;
+            }
+            DriverEvent::Done { history, text } => {
+                return Ok((text, first_batch, history));
+            }
+        }
+    }
 }
 
-/// No-tool case: with the same tool definitions attached, a plain arithmetic
-/// question must come back as text with no tool call.
-async fn run_no_tool_case(client: &Client<OpenAIConfig>, model: &str) -> Result<bool, String> {
-    let outcome = run_turn(
-        client,
-        model,
+/// Add-deck case: the model must pause at an intercepted
+/// `AddDeck{name: "Fruits", description: contains "Fruit"}` call, accept the
+/// canned result fed back, and finish with text. A follow-up driver seeded
+/// with the first run's history must then recall the deck name, proving
+/// cross-run history carry-over.
+async fn run_add_deck_case(config: &ProviderConfig) -> Result<bool, String> {
+    let driver = RigDriver::new(
+        config,
+        "You have access to deck tools. Call the add_deck tool to add the deck the user describes.",
+        Vec::new(),
+        "Add a new deck named 'Fruits' with the description 'Fruit vocabulary'. Use the add_deck tool.",
+    );
+    let (text, first_batch, history) = drive_run(driver, |call| match &call.call {
+        ToolCall::AddDeck(_) => CANNED_DECK_RESULT.to_string(),
+        ToolCall::AddCard(_) => String::from("Card added (prototype)"),
+    })
+    .await?;
+    println!("add-deck final text: {text}");
+    println!("add-deck history messages: {}", history.len());
+    let call_passed = matches!(
+        first_batch.as_deref().and_then(|calls| calls.first()),
+        Some(PendingToolCall {
+            call: ToolCall::AddDeck(args),
+            ..
+        }) if args.name == "Fruits" && args.description.contains("Fruit")
+    );
+    println!("add-deck: {}", if call_passed { "PASS" } else { "FAIL" });
+
+    let follow_up = RigDriver::new(
+        config,
         "You are a helpful assistant.",
+        history,
+        "What deck did I just ask you to add? Reply with just its name. Do not use any tools.",
+    );
+    let (follow_text, follow_batch, _) =
+        drive_run(follow_up, |_| String::from("Done (prototype)")).await?;
+    let history_passed = follow_batch.is_none() && follow_text.to_lowercase().contains("fruit");
+    println!("history-carry text: {follow_text}");
+    println!(
+        "history-carry: {}",
+        if history_passed { "PASS" } else { "FAIL" }
+    );
+    Ok(call_passed && history_passed)
+}
+
+/// No-tool case: with the same tool definitions advertised, a plain
+/// arithmetic question must come back as text with no tool call.
+async fn run_no_tool_case(config: &ProviderConfig) -> Result<bool, String> {
+    let driver = RigDriver::new(
+        config,
+        "You are a helpful assistant.",
+        Vec::new(),
         "What is 2+2? Reply with just the number. Do not use any tools.",
-        &mut |_| {},
-    )
-    .await
-    .map_err(format_provider_error_chain)?;
-    println!("no-tool outcome: {outcome:?}");
-    println!("no-tool text: {}", outcome.text);
-    let passed = outcome.tool_call.is_none();
+    );
+    let (text, batch, _) = drive_run(driver, |call| match &call.call {
+        ToolCall::AddDeck(_) => CANNED_DECK_RESULT.to_string(),
+        ToolCall::AddCard(_) => String::from("Card added (prototype)"),
+    })
+    .await?;
+    println!("no-tool text: {text}");
+    let passed = batch.is_none();
     println!("no-tool: {}", if passed { "PASS" } else { "FAIL" });
     Ok(passed)
 }
@@ -177,86 +201,4 @@ fn format_provider_error(err: impl Display) -> String {
         .chars()
         .take(MAX_ERROR_CHARS)
         .collect()
-}
-
-/// Format an `anyhow` provider failure (with its context chain) for stderr,
-/// truncated to [`MAX_ERROR_CHARS`].
-fn format_provider_error_chain(err: anyhow::Error) -> String {
-    format!("Provider error: {err:#}")
-        .chars()
-        .take(MAX_ERROR_CHARS)
-        .collect()
-}
-
-/// Build the per-run value for [`SESSION_HEADER`]: the gateway accepts any
-/// stable string and uses it to route a session's requests efficiently.
-fn build_session_id() -> String {
-    format!("srs-tui-{}", std::process::id())
-}
-
-// The keys.env loader below is a self-contained copy of the one in
-// rust/tui/examples/provider_check/main.rs: examples cannot share code
-// without a shared crate, and this binary is meant to stay standalone.
-
-/// Load `keys.env` from the working directory or its ancestors into the
-/// environment, without overriding keys that are already set. Missing file or
-/// read failures are silently ignored: the environment simply stays as-is.
-fn load_keys_env() {
-    let Some(path) = find_keys_env() else {
-        return;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
-    };
-    for (key, value) in parse_keys_env(&text) {
-        if std::env::var_os(&key).is_none() {
-            std::env::set_var(key, value);
-        }
-    }
-}
-
-/// Locate `keys.env` in the working directory, walking up to four levels of
-/// ancestors.
-fn find_keys_env() -> Option<PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    for _ in 0..=4 {
-        let candidate = dir.join("keys.env");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        dir = dir.parent()?.to_path_buf();
-    }
-    None
-}
-
-/// Parse KEY=VALUE lines from a `keys.env` file: blank lines and `#` comments
-/// are skipped, surrounding whitespace is trimmed, and matching quotes around
-/// the value are stripped. Lines without `=` are ignored.
-fn parse_keys_env(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let (key, value) = line.split_once('=')?;
-            let key = key.trim();
-            if key.is_empty() {
-                return None;
-            }
-            Some((key.to_string(), strip_quotes(value.trim())))
-        })
-        .collect()
-}
-
-/// Strip one pair of matching quotes around a value, if present.
-fn strip_quotes(value: &str) -> String {
-    let has_matching_quotes = value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')));
-    if has_matching_quotes {
-        value[1..value.len() - 1].to_string()
-    } else {
-        value.to_string()
-    }
 }

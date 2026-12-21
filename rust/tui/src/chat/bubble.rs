@@ -1057,7 +1057,7 @@ mod tests {
         // red, and the 6h window (boundary included) yellow.
         for (interval, shown, color) in [
             (3.0, " · Next review in 3d", Color::LightGreen),
-            (0.01, " · Next review in 14m", Color::LightRed),
+            (0.01, " · Next review in 14m", Color::Gray),
             (0.25, " · Next review in 6h", Color::LightYellow),
         ] {
             let line = build_rating_line(Rating::Good, Some(interval));
